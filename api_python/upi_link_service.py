@@ -13,8 +13,10 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 from curl_cffi import requests as curl_requests
 try:  # package import (api_python.upi_link_service)
     from .identity import BillingIdentity, env_billing_identity, generate_billing_identity  # noqa: F401 — re-exported for consumers
+    from .response_alias import apply_extract_aliases
 except ImportError:  # flat import (scripts/ adds api_python/ to sys.path)
     from identity import BillingIdentity, env_billing_identity, generate_billing_identity  # noqa: F401
+    from response_alias import apply_extract_aliases
 try:
     import fcntl
 except ImportError:
@@ -2107,7 +2109,7 @@ def _run_oaics_elements_path(
         raise RuntimeError(f'oaics-a checkout/confirm returned no redirect: {confirm_text[:240]}')
     long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
-    return {
+    result = {
         'success': True,
         'ok': True,
         'long_url': long_url,
@@ -2119,6 +2121,7 @@ def _run_oaics_elements_path(
         'rail_id': spec.rail_id,
         'steps': steps,
     }
+    return apply_extract_aliases(result, spec.rail_id, spec=spec)
 
 
 def _run_oaics_custom_method_path(
@@ -2190,7 +2193,7 @@ def _run_oaics_custom_method_path(
         raise RuntimeError(f'oaics-b custom_payment_method/start returned no redirect: {text[:240]}')
     long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
-    return {
+    result = {
         'success': True,
         'ok': True,
         'long_url': long_url,
@@ -2201,6 +2204,7 @@ def _run_oaics_custom_method_path(
         'rail_id': spec.rail_id,
         'steps': steps,
     }
+    return apply_extract_aliases(result, spec.rail_id, spec=spec)
 
 
 def _run_oaics_flow(
@@ -2644,7 +2648,8 @@ def _run_upi_india_phase(
         stripe_redirect = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=(spec.browser_locale or 'en').split('-')[0], stripe_version=eff_stripe_version)
     long_url = _resolve_external_redirect(client, stripe_redirect, provider_proxy, spec=spec) or stripe_redirect
     step('provider redirect', 'ok', long_url)
-    return {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id, 'billing_country': spec.country, 'currency': spec.currency, 'payment_method_id': pm_id, 'amount': amount, 'rail_id': spec.rail_id}
+    result = {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id, 'billing_country': spec.country, 'currency': spec.currency, 'payment_method_id': pm_id, 'amount': amount, 'rail_id': spec.rail_id}
+    return apply_extract_aliases(result, spec.rail_id, spec=spec)
 
 def _is_rebuild_retryable(exc: Exception) -> bool:
     detail = str(exc).lower()
