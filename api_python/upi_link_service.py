@@ -1193,7 +1193,7 @@ def extract_upi_link(
         from rail_specs import UPI_SPEC
     opts = dict(options or {})
     spec = (spec or UPI_SPEC).with_overrides(opts)
-    proxy_url = str(proxy or opts.get('proxy') or resolve_rail_proxy(spec.rail_id) or '').strip()
+    proxy_url = str(proxy or opts.get('proxy') or resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
     if not proxy_url:
         raise RuntimeError(f'proxy is required for {spec.rail_id} extraction')
     raw_session = str(access_token or '').strip()
@@ -1331,10 +1331,10 @@ def _approve_pool(
 
 def _import_oaics_runtime():
     try:
-        from .gopay_runtime import expected_amount_minor, extract_gopay_redirect
+        from .gopay_runtime import expected_amount_minor, extract_redirect_candidate
     except ImportError:
-        from gopay_runtime import expected_amount_minor, extract_gopay_redirect
-    return expected_amount_minor, extract_gopay_redirect
+        from gopay_runtime import expected_amount_minor, extract_redirect_candidate
+    return expected_amount_minor, extract_redirect_candidate
 
 
 def _oaics_headers(
@@ -1638,7 +1638,7 @@ def _run_oaics_elements_path(
     attestation: str = '',
     account_id: str = '',
 ) -> dict[str, Any]:
-    _, extract_gopay_redirect = _import_oaics_runtime()
+    _, extract_redirect_candidate = _import_oaics_runtime()
     customer_secret = _first_string(state, ['customer_session_client_secret'])
     pk = _first_string(state, ['publishable_key']) or stripe_pk
     if not customer_secret:
@@ -1697,7 +1697,7 @@ def _run_oaics_elements_path(
     confirm_due = _oaics_amount_minor(confirmed)
     if amount_max is not None and confirm_due is not None and confirm_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-a amount policy failed after confirm: amount={confirm_due}')
-    raw_redirect = _extract_redirect_url(confirmed, spec) or extract_gopay_redirect(confirmed) or _extract_rail_from_text(confirm_text, spec)
+    raw_redirect = _extract_redirect_url(confirmed, spec) or extract_redirect_candidate(confirmed, spec) or _extract_rail_from_text(confirm_text, spec)
     if not raw_redirect:
         raise RuntimeError(f'oaics-a checkout/confirm returned no redirect: {confirm_text[:240]}')
     long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
@@ -1731,7 +1731,7 @@ def _run_oaics_custom_method_path(
     attestation: str = '',
     account_id: str = '',
 ) -> dict[str, Any]:
-    _, extract_gopay_redirect = _import_oaics_runtime()
+    _, extract_redirect_candidate = _import_oaics_runtime()
     custom_method_id = _resolve_oaics_cpmt_id(spec, opts, state)
     if opts.get('expected_amount') is not None and str(opts.get('expected_amount')).strip() != '':
         expected_oaics_amount = int(opts['expected_amount'])
@@ -1767,7 +1767,7 @@ def _run_oaics_custom_method_path(
     amount_max = spec.resolve_amount_max()
     if amount_max is not None and oaics_due is not None and oaics_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-b amount policy failed: amount={oaics_due}')
-    raw_redirect = _extract_redirect_url(started, spec) or extract_gopay_redirect(started)
+    raw_redirect = _extract_redirect_url(started, spec) or extract_redirect_candidate(started, spec)
     if not raw_redirect:
         raise RuntimeError(f'oaics-b custom_payment_method/start returned no redirect: {text[:240]}')
     long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
@@ -2181,15 +2181,64 @@ def _poll_upi_redirect_after_approve(client: UpiHttpClient, cs_id: str, stripe_p
     return _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=MAX_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.2, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
 
 def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, *, max_attempts: int | None=None, sleep_sec: float=1.2, quiet: bool=False, spec: Any=None, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> str:
+    try:
+        from .poll_fallback import (
+            StripePollFailure,
+            build_intent_url,
+            extract_intent_id,
+            extract_intent_redirect,
+            inspect_poll_payload,
+        )
+    except ImportError:
+        from poll_fallback import (
+            StripePollFailure,
+            build_intent_url,
+            extract_intent_id,
+            extract_intent_redirect,
+            inspect_poll_payload,
+        )
+
     form = _stripe_poll_form(stripe_pk, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
     last_summary = ''
     attempts = int(max_attempts or MAX_REDIRECT_POLL_ATTEMPTS)
     for attempt in range(1, attempts + 1):
         st, text, _ = client.request('GET', f'https://api.stripe.com/v1/payment_pages/{cs_id}', headers=_stripe_headers(client), form=form, proxy=provider_proxy)
         payload = _json_or_error(st, text, 'stripe payment_pages poll')
+
+        failure = inspect_poll_payload(payload)
+        if failure is not None:
+            steps.append({'name': 'stripe poll failure', 'status': 'fail', 'detail': f'{failure.reason_code}: {failure.detail[:180]}'})
+            raise failure
+
         url = _extract_redirect_url(payload, spec) or _extract_rail_from_text(text, spec)
         if url:
             return url
+
+        kind, intent_id = extract_intent_id(payload)
+        if kind and intent_id:
+            try:
+                intent_st, intent_text, _ = client.request(
+                    'GET',
+                    build_intent_url(kind, intent_id, stripe_pk),
+                    headers=_stripe_headers(client),
+                    form=form,
+                    proxy=provider_proxy,
+                )
+                if intent_st == 200:
+                    intent_payload = _json_or_error(intent_st, intent_text, f'{kind} lookup')
+                    fallback_failure = inspect_poll_payload(intent_payload)
+                    if fallback_failure is not None:
+                        steps.append({'name': 'stripe intent failure', 'status': 'fail', 'detail': f'{fallback_failure.reason_code}: {fallback_failure.detail[:180]}'})
+                        raise fallback_failure
+                    intent_url = extract_intent_redirect(intent_payload) or _extract_redirect_url(intent_payload, spec)
+                    if intent_url:
+                        steps.append({'name': 'stripe intent redirect', 'status': 'ok', 'detail': f'{kind}={intent_id}'})
+                        return intent_url
+            except StripePollFailure:
+                raise
+            except Exception as intent_exc:
+                steps.append({'name': 'stripe intent lookup', 'status': 'warn', 'detail': str(intent_exc)[:160]})
+
         last_summary = _payment_page_poll_summary(payload)
         if attempt < attempts:
             if not quiet:
