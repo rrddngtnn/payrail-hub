@@ -3,8 +3,8 @@ const INSTANCE_RE = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+([A-Za-z_$][\w$]*)\s
 const TURNSTILE_RE = /\.dx\s*\?\s*await\s+([A-Za-z_$][\w$]*)\s*\(/;
 const SO_SNAP_RE = /snapshot_dx\)return null;try\{return await\s+([A-Za-z_$][\w$]*)\(/;
 const SO_COLLECT_RE = /sessionObserverCollectorActive=!0,void\s+([A-Za-z_$][\w$]*)\(/;
-const BIND_PROOF_RE = /\b([A-Za-z_$][\w$]*)\([^(){};]{0,120}cachedProof\b[^(){};]{0,80}\)/g;
-const BIND_CHATREQ_RE = /\b([A-Za-z_$][\w$]*)\([^(){};]{0,120}cachedChatReq\b[^(){};]{0,80}\)/g;
+const BIND_PROOF_RE = /\b([A-Za-z_$][\w$]*)\((?:[^(){};]|\(\d+\)){0,120}cachedProof\b(?:[^(){};]|\(\d+\)){0,80}\)/g;
+const BIND_CHATREQ_RE = /\b([A-Za-z_$][\w$]*)\((?:[^(){};]|\(\d+\)){0,120}cachedChatReq\b(?:[^(){};]|\(\d+\)){0,80}\)/g;
 const EXPORT_TOKEN_RE = /(([A-Za-z_$][\w$]*)\.token\s*=\s*[A-Za-z_$][\w$]*)\s*,\s*\2\s*\}\s*\(\s*\{\s*\}\s*\)/;
 const EXPORT_RETURN_RE = /(return\s+([A-Za-z_$][\w$]*)\s*;?\s*\}\s*\)?\s*\(\s*\{\s*\}\s*\))/;
 
@@ -184,6 +184,7 @@ function installRuntime(payload) {
   globalThis.SentinelSDK = undefined;
 
   const pageUrl = parsePageUrl(payload.page_url || "https://chatgpt.com/");
+  const sentinelVersion = String(payload.sentinel_version || "").trim() || "20260810913b";
 
   const screen = {
     width: Number(payload.screen_width || 1366),
@@ -205,7 +206,7 @@ function installRuntime(payload) {
     URL: pageUrl.href,
     cookie: `oai-did=${encodeURIComponent(payload.device_id || "")}`,
     scripts,
-    currentScript: { src: "https://sentinel.openai.com/sentinel/sdk.js", getAttribute() { return null; } },
+    currentScript: { src: `https://sentinel.openai.com/sentinel/${sentinelVersion}/sdk.js`, getAttribute() { return null; } },
     documentElement,
     body: createElement("body"),
     head: createElement("head"),

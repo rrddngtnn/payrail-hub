@@ -15,11 +15,9 @@ from typing import Any
 _ATTESTATION_RE = re.compile(r'"webDeploymentAttestation"\s*:\s*"([^"]+)"')
 _ATTESTATION_ALT_RE = re.compile(r'[^A-Za-z0-9]webDeploymentAttestation[=:]\s*["\']?([A-Za-z0-9._-]+)')
 _PM_REDIRECT_RE = re.compile(r'https?://pm-redirects\.stripe\.com/authorize/[^\s\"\'<>]+')
-_MIDTRANS_REDIRECT_RE = re.compile(
-    r'https?://app\.midtrans\.com/snap/v[34]/redirection/[0-9a-fA-F-]{36}'
-)
-_MIDTRANS_ANY_RE = re.compile(r'https?://app\.midtrans\.com/[^\s\"\'<>]+')
+_STRIPE_HOOKS_REDIRECT_RE = re.compile(r'https?://hooks\.stripe\.com/redirect/[^\s\"\'<>]+')
 _GENERIC_URL_RE = re.compile(r'https?://[^\s\"\'<>]+')
+_LEGACY_ATTESTATION_ENV_KEYS = ("MIN_OAICS_ATTESTATION", "MIN_GCASH_ATTESTATION")
 _META_REFRESH_RE = re.compile(r"(?i)url\s*=\s*['\"]?([^'\"\s>]+)")
 _DEFAULT_STRIPE_VERSION = (
     "2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1"
@@ -43,14 +41,15 @@ def extract_attestation(html: str) -> str:
 
 
 def attestation_from_env(rail_id: str = "", override: str = "") -> str:
-    """Resolve attestation: per-request override > PAYRAIL_ATTESTATION_<RAIL> > global env."""
+    """Resolve attestation: override > PAYRAIL_ATTESTATION_<RAIL> > PAYRAIL_ATTESTATION > legacy fallbacks."""
     if override and "." in str(override).strip():
         return str(override).strip()
     rid = str(rail_id or "").strip().upper()
     keys = []
     if rid:
         keys.append(f"PAYRAIL_ATTESTATION_{rid}")
-    keys.extend(("PAYRAIL_ATTESTATION", "MIN_OAICS_ATTESTATION", "MIN_GCASH_ATTESTATION"))
+    keys.append("PAYRAIL_ATTESTATION")
+    keys.extend(_LEGACY_ATTESTATION_ENV_KEYS)
     for key in keys:
         value = str(os.environ.get(key) or "").strip()
         if value and "." in value:
@@ -161,10 +160,10 @@ def extract_redirect_candidate(payload: Any, spec: Any = None) -> str:
         text = str(payload or "")
     if spec is not None and getattr(spec, "url_patterns", None):
         for pat in spec.url_patterns:
-            m = re.search(pat, text, re.I)
+            m = pat.search(text) if isinstance(pat, re.Pattern) else re.search(pat, text, re.I)
             if m:
                 return m.group(0)
-    match = _PM_REDIRECT_RE.search(text) or _MIDTRANS_REDIRECT_RE.search(text) or _MIDTRANS_ANY_RE.search(text)
+    match = _PM_REDIRECT_RE.search(text) or _STRIPE_HOOKS_REDIRECT_RE.search(text)
     if match:
         return match.group(0)
     for m in _GENERIC_URL_RE.finditer(text):

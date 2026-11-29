@@ -24,7 +24,7 @@ Implementation:
     pure-Python `build_sentinel_token`, so callers don't need to change
 
 Public API:
-  - `get_sentinel_token_via_quickjs(session, device_id, flow, ...) -> str | None`
+  - `get_sentinel_token_via_quickjs(session, device_id, *, flow=..., ...) -> str | None`
 """
 from __future__ import annotations
 
@@ -47,9 +47,15 @@ SENTINEL_FRAME_URL = "https://sentinel.openai.com/backend-api/sentinel/frame.htm
 _SENTINEL_VERSION_RE = re.compile(r"/sentinel/([0-9a-f]{8,20})/sdk\.js")
 _CACHED_SENTINEL_VERSION: Optional[str] = None
 
-SENTINEL_VERSION = (os.environ.get("PAYRAIL_SENTINEL_VERSION") or "").strip() or DEFAULT_SENTINEL_VERSION
-SENTINEL_SDK_URL = f"https://sentinel.openai.com/sentinel/{SENTINEL_VERSION}/sdk.js"
 SENTINEL_REQ_URL = "https://sentinel.openai.com/backend-api/sentinel/req"
+
+
+def __getattr__(name: str) -> str:
+    if name == "SENTINEL_VERSION":
+        return discover_sentinel_version()
+    if name == "SENTINEL_SDK_URL":
+        return f"https://sentinel.openai.com/sentinel/{discover_sentinel_version()}/sdk.js"
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def discover_sentinel_version(*, force_refresh: bool = False, timeout: float = 5.0) -> str:
@@ -410,7 +416,7 @@ def _sanitized_node_env(sdk_file: Path, quickjs_script: Path, timeout_ms: int) -
             env[key] = val
     env["OPENAI_SENTINEL_SDK_FILE"] = str(sdk_file)
     env["OPENAI_SENTINEL_QUICKJS_SCRIPT"] = str(quickjs_script)
-    env["OPENAI_SENTINEL_VM_TIMEOUT_MS"] = str(min(timeout_ms, 30000))
+    env["OPENAI_SENTINEL_VM_TIMEOUT_MS"] = str(min(timeout_ms, 60000))
     return env
 
 
@@ -487,6 +493,8 @@ def get_sentinel_token_via_quickjs(
     log: Optional[Callable[[str], None]] = None,
     page_url: str = "",
     proxy: str = "",
+    user_agent: str = "",
+    language: str = "",
 ) -> Optional[str]:
     """Try the QuickJS path. Return JSON string on success, None on any failure.
 
@@ -501,13 +509,23 @@ def get_sentinel_token_via_quickjs(
     did = str(device_id or uuid.uuid4())
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
     effective_proxy = _extract_session_proxy(session, proxy)
+    resolved_ua = str(user_agent or "").strip()
+    resolved_lang = str(language or "").strip()
     try:
         ver = discover_sentinel_version()
         sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
 
-        req_payload: dict[str, Any] = {"device_id": did, "page_url": resolved_page_url}
+        req_payload: dict[str, Any] = {
+            "device_id": did,
+            "page_url": resolved_page_url,
+            "sentinel_version": ver,
+        }
         if effective_proxy:
             req_payload["proxy"] = effective_proxy
+        if resolved_ua:
+            req_payload["user_agent"] = resolved_ua
+        if resolved_lang:
+            req_payload["language"] = resolved_lang
         requirements = _run_quickjs_action(
             action="requirements",
             sdk_file=sdk_file,
@@ -533,9 +551,14 @@ def get_sentinel_token_via_quickjs(
             "request_p": request_p,
             "challenge": challenge,
             "page_url": resolved_page_url,
+            "sentinel_version": ver,
         }
         if effective_proxy:
             solve_payload["proxy"] = effective_proxy
+        if resolved_ua:
+            solve_payload["user_agent"] = resolved_ua
+        if resolved_lang:
+            solve_payload["language"] = resolved_lang
         solved = _run_quickjs_action(
             action="solve",
             sdk_file=sdk_file,
@@ -549,8 +572,10 @@ def get_sentinel_token_via_quickjs(
             return None
 
         t_raw = solved.get("t")
-        t_value = "" if t_raw is None else str(t_raw).strip()
-        if not t_value:
+        t_value: Optional[str] = None if t_raw is None else (str(t_raw).strip() or None)
+        turnstile = challenge.get("turnstile")
+        has_turnstile_dx = isinstance(turnstile, dict) and bool(str(turnstile.get("dx") or "").strip())
+        if not t_value and has_turnstile_dx:
             log("Sentinel QuickJS failed: solve did not return a valid t")
             return None
 
@@ -559,7 +584,7 @@ def get_sentinel_token_via_quickjs(
             separators=(",", ":"),
             ensure_ascii=False,
         )
-        log(f"Sentinel QuickJS success (p_len={len(final_p)} t_len={len(t_value)} c_len={len(c_value)})")
+        log(f"Sentinel QuickJS success (p_len={len(final_p)} t_len={len(t_value or '')} c_len={len(c_value)})")
         return token
     except Exception as e:
         log(f"Sentinel QuickJS exception: {e}")
@@ -575,6 +600,8 @@ def get_sentinel_so_token_via_quickjs(
     log: Optional[Callable[[str], None]] = None,
     page_url: str = "",
     proxy: str = "",
+    user_agent: str = "",
+    language: str = "",
 ) -> Optional[str]:
     """Generate OpenAI-Sentinel-SO-Token via the SDK's `observer` action."""
     log = log or (lambda m: logger.info(m))
@@ -585,6 +612,8 @@ def get_sentinel_so_token_via_quickjs(
     did = str(device_id or uuid.uuid4())
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
     effective_proxy = _extract_session_proxy(session, proxy)
+    resolved_ua = str(user_agent or "").strip()
+    resolved_lang = str(language or "").strip()
     try:
         ver = discover_sentinel_version()
         sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
@@ -592,9 +621,14 @@ def get_sentinel_so_token_via_quickjs(
             "device_id": did,
             "flow": flow,
             "page_url": resolved_page_url,
+            "sentinel_version": ver,
         }
         if effective_proxy:
             obs_payload["proxy"] = effective_proxy
+        if resolved_ua:
+            obs_payload["user_agent"] = resolved_ua
+        if resolved_lang:
+            obs_payload["language"] = resolved_lang
         out = _run_quickjs_action(
             action="observer",
             sdk_file=sdk_file,
