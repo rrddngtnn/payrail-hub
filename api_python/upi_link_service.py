@@ -65,6 +65,8 @@ def _normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
         ('promoId', 'promo_campaign_id'),
         ('retryCount', 'retry_count'),
         ('setupRetry', 'setup_retry'),
+        ('stripeProxy', 'stripe_proxy'),
+        ('directStripe', 'direct_stripe'),
     )
     for src, dst in alias_pairs:
         if src in opts and opts[src] is not None:
@@ -596,6 +598,33 @@ def resolve_rail_proxy(rail_id: str, *, spec: Any = None) -> str:
         return rewritten or val
     return DEFAULT_LOCAL_PROXY
 
+def _resolve_stripe_proxy(default_proxy: str, *, spec: Any=None, options: dict[str, Any] | None=None) -> str:
+    """Resolve the egress route for api.stripe.com independently of chatgpt.com."""
+    _load_env_file()
+    opts = _normalize_options(options)
+    rid = (getattr(spec, 'rail_id', '') or 'rail').upper()
+    raw = opts.get('stripe_proxy')
+    if raw is not None and str(raw).strip():
+        val = str(raw).strip()
+        if val.lower() in ('direct', 'none', 'off', '0', 'false'):
+            return ''
+        return val
+    direct = opts.get('direct_stripe')
+    if direct is not None and not _is_disabled_option(direct):
+        if str(direct).strip().lower() in ('1', 'true', 'yes', 'on'):
+            return ''
+    for key in (f'PAYRAIL_STRIPE_PROXY_{rid}', 'PAYRAIL_STRIPE_PROXY'):
+        val = str(os.environ.get(key) or '').strip()
+        if val:
+            if val.lower() in ('direct', 'none', 'off', '0', 'false'):
+                return ''
+            return val
+    for key in (f'PAYRAIL_DIRECT_STRIPE_{rid}', 'PAYRAIL_DIRECT_STRIPE'):
+        val = str(os.environ.get(key) or '').strip()
+        if val and not _is_disabled_option(val):
+            return ''
+    return str(default_proxy or '').strip()
+
 def _load_chatgpt_rt_env_file() -> None:
     path = os.path.join(_project_root(), 'env_chatgpt_rt.txt')
     if not os.path.isfile(path):
@@ -1039,7 +1068,7 @@ class UpiHttpClient:
         return {'User-Agent': self.ua, 'Accept-Language': self.accept_language, 'sec-ch-ua': self.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': self.sec_ch_ua_platform, 'sec-ch-ua-full-version': f'"{self.chrome_full}"'}
 
     def _apply_proxy(self, proxy: str | None) -> str:
-        effective = str(proxy or self.base_proxy or '').strip()
+        effective = str(self.base_proxy if proxy is None else proxy).strip()
         self.proxy = effective
         if effective:
             self.session.proxies.update({'http': effective, 'https': effective})
@@ -1596,9 +1625,10 @@ def extract_upi_link(
         step('session refresh', 'ok', 'accessToken refreshed via sessionToken')
     max_attempts = _resolve_positive_int(opts.get('retry_count'), MAX_REBUILD_ATTEMPTS, minimum=1, maximum=10)
     for attempt in range(1, max_attempts + 1):
+        active_proxy = _proxy_with_fresh_sid(proxy_url) if attempt > 1 else proxy_url
         if attempt > 1:
-            step('rebuild checkout', 'info', f'attempt {attempt}/{max_attempts}')
-        client = UpiHttpClient(proxy_url, region=spec.country, accept_language=spec.accept_language, locale=spec.browser_locale)
+            step('rebuild checkout', 'info', f'attempt {attempt}/{max_attempts}; fresh SID')
+        client = UpiHttpClient(active_proxy, region=spec.country, accept_language=spec.accept_language, locale=spec.browser_locale)
         try:
             result = _run_upi_attempt(client, token, step, steps, spec=spec, options=opts, job_id=job_id)
             result['steps'] = steps
@@ -1959,9 +1989,6 @@ def _oaics_confirmation_token(
         'return_url': return_url,
         'mandate_data[customer_acceptance][type]': 'online',
         'mandate_data[customer_acceptance][online][infer_from_client]': 'true',
-        'guid': sid,
-        'muid': sid,
-        'sid': sid,
         '_stripe_version': eff_stripe_version,
         'client_attribution_metadata[client_session_id]': stripe_js_id,
         'client_attribution_metadata[elements_session_id]': elements_session_id,
@@ -1973,17 +2000,6 @@ def _oaics_confirmation_token(
         form['payment_method_data[billing_details][phone]'] = billing.phone
     if elements_config_id:
         form['client_attribution_metadata[elements_session_config_id]'] = elements_config_id
-    try:
-        try:
-            from .gopay_runtime import apply_runtime_fingerprint
-        except ImportError:
-            from gopay_runtime import apply_runtime_fingerprint
-        fp_overrides = dict(options or {})
-        if eff_stripe_version and not fp_overrides.get('stripe_version'):
-            fp_overrides['stripe_version'] = eff_stripe_version
-        apply_runtime_fingerprint(form, rail_id=spec.rail_id, overrides=fp_overrides)
-    except ImportError:
-        pass
     st, text, _ = client.request(
         'POST', 'https://api.stripe.com/v1/confirmation_tokens',
         headers=hdrs, form=form, proxy=proxy,
@@ -2017,18 +2033,54 @@ def _oaics_confirm_checkout(
     )
     body = {
         'checkout_session_id': cs_id,
-        'processor_entity': processor_entity,
-        'confirmation_token': ctoken_id,
-        'payment_method_type': spec.payment_method_type,
-        'return_url': return_url,
-        'expected_amount': amount,
-        'currency': spec.currency,
+        'confirm_token': ctoken_id,
+        'selected_payment_method_type': spec.payment_method_type,
     }
     st, text, _ = client.request(
         'POST', 'https://chatgpt.com/backend-api/payments/checkout/confirm',
         headers=hdrs, json_body=body, proxy=proxy,
     )
     return _json_or_error(st, text, 'oaics-a checkout/confirm'), text
+
+
+def _oaics_confirm_stripe_intent(
+    client: UpiHttpClient,
+    intent_id: str,
+    client_secret: str,
+    ctoken_id: str,
+    return_url: str,
+    stripe_pk: str,
+    stripe_js_id: str,
+    stripe_version: str,
+    proxy: str,
+    *,
+    spec: Any,
+    intent_type: str = '',
+) -> tuple[str, str]:
+    """Confirm the deferred intent Stripe created during checkout/confirm."""
+    try:
+        from .poll_fallback import extract_intent_redirect
+    except ImportError:
+        from poll_fallback import extract_intent_redirect
+    is_setup = str(intent_type).strip().lower() == 'setup_intent' or intent_id.startswith('seti_')
+    kind = 'setup_intents' if is_setup else 'payment_intents'
+    hdrs = _stripe_headers(client)
+    hdrs['accept'] = 'application/json'
+    form = {
+        'client_secret': client_secret,
+        'confirmation_token': ctoken_id,
+        'return_url': return_url,
+        'key': stripe_pk,
+        '_stripe_version': stripe_version,
+        'client_attribution_metadata[client_session_id]': stripe_js_id,
+        'client_attribution_metadata[merchant_integration_source]': 'l1',
+    }
+    st, text, _ = client.request(
+        'POST', f'https://api.stripe.com/v1/{kind}/{intent_id}/confirm',
+        headers=hdrs, form=form, proxy=proxy,
+    )
+    data = _json_or_error(st, text, 'oaics-a stripe intent confirm')
+    return extract_intent_redirect(data) or '', intent_id
 
 
 def _run_oaics_elements_path(
@@ -2050,10 +2102,14 @@ def _run_oaics_elements_path(
     job_id: str = '',
     sessionshift_bridge: str = '',
     checkout_amount: int | None = None,
+    stripe_client: UpiHttpClient | None = None,
+    stripe_proxy: str | None = None,
 ) -> dict[str, Any]:
     _, extract_redirect_candidate = _import_oaics_runtime()
     eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, opts)
     eff_bridge = str(sessionshift_bridge or '').strip() or _resolve_sessionshift_bridge(opts)
+    stripe_client = stripe_client or client
+    stripe_proxy = checkout_proxy if stripe_proxy is None else stripe_proxy
     customer_secret = _first_string(state, ['customer_session_client_secret'])
     pk = _first_string(state, ['publishable_key']) or stripe_pk
     if not customer_secret:
@@ -2091,7 +2147,7 @@ def _run_oaics_elements_path(
 
     stripe_js_id = str(uuid.uuid4())
     elements_session_id, elements_config_id = _oaics_elements_session(
-        client, pk, customer_secret, amount, stripe_js_id, checkout_proxy,
+        stripe_client, pk, customer_secret, amount, stripe_js_id, stripe_proxy,
         spec=spec, stripe_version=eff_stripe_version, options=opts,
     )
     step('oaics-a elements session', 'ok', f'sid={elements_session_id[:18]}; cfg={elements_config_id[:12]}')
@@ -2105,7 +2161,7 @@ def _run_oaics_elements_path(
     )
 
     ctoken_id = _oaics_confirmation_token(
-        client, pk, billing, email, return_url, stripe_js_id, elements_session_id, elements_config_id, checkout_proxy,
+        stripe_client, pk, billing, email, return_url, stripe_js_id, elements_session_id, elements_config_id, stripe_proxy,
         spec=spec, stripe_version=eff_stripe_version, options=opts,
     )
     step('oaics-a confirmation token', 'ok', ctoken_id)
@@ -2119,8 +2175,19 @@ def _run_oaics_elements_path(
         raise RuntimeError(f'{spec.rail_id} oaics-a amount policy failed after confirm: amount={confirm_due}')
     raw_redirect = _extract_redirect_url(confirmed, spec) or extract_redirect_candidate(confirmed, spec) or _extract_rail_from_text(confirm_text, spec)
     if not raw_redirect:
+        csecret = _first_string(confirmed, ['client_secret'])
+        if csecret and '_secret_' in csecret:
+            intent_id = csecret.split('_secret_', 1)[0]
+            raw_redirect, _ = _oaics_confirm_stripe_intent(
+                stripe_client, intent_id, csecret, ctoken_id,
+                _first_string(confirmed, ['confirm_return_url']) or return_url,
+                pk, stripe_js_id, eff_stripe_version, stripe_proxy,
+                spec=spec, intent_type=str(confirmed.get('type') or ''),
+            )
+            step('oaics-a stripe intent confirm', 'ok', f'{intent_id}; redirect={bool(raw_redirect)}')
+    if not raw_redirect:
         raise RuntimeError(f'oaics-a checkout/confirm returned no redirect: {confirm_text[:240]}')
-    long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
+    long_url = _resolve_external_redirect(stripe_client, raw_redirect, stripe_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
     result = {
         'success': True,
@@ -2239,6 +2306,8 @@ def _run_oaics_flow(
     sessionshift_bridge: str = '',
     checkout_amount: int | None = None,
     checkout_minor: int | None = None,
+    stripe_client: UpiHttpClient | None = None,
+    stripe_proxy: str | None = None,
 ) -> dict[str, Any]:
     eff_bridge = str(sessionshift_bridge or '').strip() or _resolve_sessionshift_bridge(opts)
     state: dict[str, Any] | None = None
@@ -2267,6 +2336,7 @@ def _run_oaics_flow(
                 spec=spec, opts=opts, attestation=attestation, account_id=account_id,
                 stripe_version=stripe_version, job_id=job_id,
                 sessionshift_bridge=eff_bridge, checkout_amount=checkout_amount,
+                stripe_client=stripe_client, stripe_proxy=stripe_proxy,
             )
         except Exception as oaics_a_exc:
             step('oaics-a fallback', 'warn', f'oaics-a failed ({str(oaics_a_exc)[:160]}); retrying via oaics-b')
@@ -2314,6 +2384,7 @@ def _run_upi_attempt(
     sessionshift_bridge = _resolve_sessionshift_bridge(opts)
     india_base = client.base_proxy
     checkout_proxy = proxy_for_region(india_base, spec.country) or india_base
+    stripe_proxy = _resolve_stripe_proxy(checkout_proxy, spec=spec, options=opts)
     headers = _chatgpt_headers(client, token, sessionshift_bridge=sessionshift_bridge)
     step('browser fingerprint', 'ok', f'{spec.country} chrome TLS={client.impersonate}; ua=Chrome/{client.chrome_full}; locale={client.locale}; did={client.device_id[:8]}')
     _human_pause('short')
@@ -2325,20 +2396,20 @@ def _run_upi_attempt(
     ch = dict(headers)
     ch['x-openai-target-path'] = '/backend-api/payments/checkout'
     ch['x-openai-target-route'] = '/backend-api/payments/checkout'
-    ch.update(_sentinel_checkout_headers(client, page_url='https://chatgpt.com/'))
     attestation = ''
     account_id = ''
-    # webDeploymentAttestation — deployment-level proof exposed in chatgpt.com HTML (~1h valid)
+    # Warm up chatgpt.com/ and sentinel/ping BEFORE building the sentinel token and
+    # sending checkout so __cf_bm + edge cookies are populated first.
     try:
         try:
             from .gopay_runtime import attestation_from_env, extract_attestation, jwt_account_id as _rt_account_id
         except ImportError:
             from gopay_runtime import attestation_from_env, extract_attestation, jwt_account_id as _rt_account_id
         _att = attestation_from_env(spec.rail_id, str(opts.get('attestation') or '').strip())
+        _promo_q = (checkout_body.get('promo_campaign') or {}).get('promo_campaign_id') or ''
+        _warm_url = f'https://chatgpt.com/?promo_campaign={_promo_q}' if _promo_q else 'https://chatgpt.com/'
+        _ws, _wtext, _ = client.request('GET', _warm_url, headers={'accept': 'text/html,application/xhtml+xml', 'user-agent': client.ua}, proxy=checkout_proxy)
         if not _att:
-            _promo_q = (checkout_body.get('promo_campaign') or {}).get('promo_campaign_id') or ''
-            _warm_url = f'https://chatgpt.com/?promo_campaign={_promo_q}' if _promo_q else 'https://chatgpt.com/'
-            _ws, _wtext, _ = client.request('GET', _warm_url, headers={'accept': 'text/html,application/xhtml+xml', 'user-agent': client.ua}, proxy=checkout_proxy)
             _att = extract_attestation(_wtext)
         if _att:
             attestation = _att
@@ -2351,9 +2422,22 @@ def _run_upi_attempt(
         account_id = _jwt_account_id(token)
         if account_id:
             ch['ChatGPT-Account-Id'] = account_id
-    # Refresh cookie header after warmup GET so __cf_bm is preserved on checkout create.
     headers['cookie'] = _merged_cookie_header(client)
     ch['cookie'] = headers['cookie']
+    _warmup_india_client(client, token, checkout_proxy)
+    try:
+        client.request(
+            'GET',
+            f'https://chatgpt.com/backend-api/checkout_pricing_config/configs/{spec.country}',
+            headers=_target_headers(headers, f'/backend-api/checkout_pricing_config/configs/{spec.country}', 'https://chatgpt.com/'),
+            proxy=checkout_proxy,
+            timeout=20.0,
+        )
+    except Exception:
+        pass
+    headers['cookie'] = _merged_cookie_header(client)
+    ch['cookie'] = headers['cookie']
+    ch.update(_sentinel_checkout_headers(client, page_url='https://chatgpt.com/'))
     status, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout', headers=ch, json_body=checkout_body, proxy=checkout_proxy)
     headers['cookie'] = _merged_cookie_header(client)
     checkout = _json_or_error(status, text, 'checkout create')
@@ -2367,18 +2451,30 @@ def _run_upi_attempt(
     step('checkout', 'ok', f'{spec.country} bootstrap cs={cs_id}')
 
     if cs_id.startswith('oaics_'):
-        return _run_oaics_flow(
-            client, token, cs_id, processor_entity, stripe_pk, checkout_proxy,
-            step, steps,
-            spec=spec, opts=opts,
-            attestation=attestation,
-            account_id=account_id,
-            stripe_version=stripe_version,
-            job_id=job_id,
-            sessionshift_bridge=sessionshift_bridge,
-            checkout_amount=checkout_amount,
-            checkout_minor=checkout_minor,
-        )
+        stripe_client: UpiHttpClient | None = None
+        if stripe_proxy != checkout_proxy:
+            stripe_client = UpiHttpClient(
+                stripe_proxy, region=spec.country,
+                accept_language=spec.accept_language, locale=spec.browser_locale,
+            )
+            step('stripe route', 'ok', 'direct' if not stripe_proxy else 'separate egress')
+        try:
+            return _run_oaics_flow(
+                client, token, cs_id, processor_entity, stripe_pk, checkout_proxy,
+                step, steps,
+                spec=spec, opts=opts,
+                attestation=attestation,
+                account_id=account_id,
+                stripe_version=stripe_version,
+                job_id=job_id,
+                sessionshift_bridge=sessionshift_bridge,
+                checkout_amount=checkout_amount,
+                checkout_minor=checkout_minor,
+                stripe_client=stripe_client, stripe_proxy=stripe_proxy,
+            )
+        finally:
+            if stripe_client is not None:
+                stripe_client.close()
 
     _human_pause('med')
 
@@ -2673,6 +2769,8 @@ def _is_rebuild_retryable(exc: Exception) -> bool:
     if 'amount policy' in detail:
         return True
     if 'redirect not ready' in detail or 'redirect url resolution' in detail:
+        return True
+    if 'unusual activity' in detail:
         return True
     return any((code in detail for code in ('502', '503', '504')))
 

@@ -6,6 +6,7 @@ import os
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, 'api_python'))
 try:
     from api_python.precheck import precheck_account, resolve_default_coupon
@@ -42,6 +43,8 @@ def main() -> int:
     parser.add_argument('--js-checksum', default='', help='Stripe.js js_checksum anti-bot override')
     parser.add_argument('--rv-timestamp', default='', help='Stripe.js rv_timestamp anti-bot override')
     parser.add_argument('--stripe-version', default='', help='Stripe API version + beta flags override')
+    parser.add_argument('--stripe-proxy', default='', help='Separate egress route for api.stripe.com (direct/off/none = no proxy)')
+    parser.add_argument('--direct-stripe', action='store_true', help='Route api.stripe.com without a proxy')
     parser.add_argument('--stripe-runtime-version', default='', help='Stripe.js runtime version hash override')
     parser.add_argument('--attestation', default='', help='webDeploymentAttestation header override')
     parser.add_argument('--billing-json', default='', help='JSON string or path to JSON file with billing overrides {name,line1,city,state,postal,country,phone}')
@@ -67,11 +70,14 @@ def main() -> int:
         ('stripe_js_checksum', args.js_checksum),
         ('stripe_rv_timestamp', args.rv_timestamp),
         ('stripe_version', args.stripe_version),
+        ('stripe_proxy', args.stripe_proxy),
         ('stripe_runtime_version', args.stripe_runtime_version),
         ('attestation', args.attestation),
     ):
         if val != '':
             options[key] = val
+    if args.direct_stripe:
+        options['direct_stripe'] = True
     if args.pool_keep is not None:
         options['pool_keep'] = args.pool_keep
     if args.pool_max is not None:
