@@ -1,10 +1,11 @@
-"""GoPay modern checkout helpers — ported from yb1320057104/tilian:gopay_engine/gopay_custom_flow.py.
+"""Universal modern checkout runtime helpers (attestation, Stripe fingerprint, redirect extraction).
 
-Pure functions; no side effects beyond the HTTP calls the caller asks for.
-Designed to plug into payrail-hub's `_run_upi_attempt` / `_run_upi_india_phase`.
+Pure functions; no hardcoded rail lock-in. Every knob accepts per-request overrides,
+per-rail env vars (`PAYRAIL_*_<RAIL>`), and global env vars (`PAYRAIL_*`).
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -12,17 +13,17 @@ from typing import Any
 
 _ATTESTATION_RE = re.compile(r'"webDeploymentAttestation"\s*:\s*"([^"]+)"')
 _ATTESTATION_ALT_RE = re.compile(r'[^A-Za-z0-9]webDeploymentAttestation[=:]\s*["\']?([A-Za-z0-9._-]+)')
-_OAICS_GOPAY_CUSTOM_METHOD_ID = "gopay"
 _PM_REDIRECT_RE = re.compile(r'https?://pm-redirects\.stripe\.com/authorize/[^\s\"\'<>]+')
 _MIDTRANS_REDIRECT_RE = re.compile(
     r'https?://app\.midtrans\.com/snap/v[34]/redirection/[0-9a-fA-F-]{36}'
 )
 _MIDTRANS_ANY_RE = re.compile(r'https?://app\.midtrans\.com/[^\s\"\'<>]+')
+_GENERIC_URL_RE = re.compile(r'https?://[^\s\"\'<>]+')
 _META_REFRESH_RE = re.compile(r"(?i)url\s*=\s*['\"]?([^'\"\s>]+)")
-_CHATGPT_CLIENT_VERSION = "prod-180ca8b8699a733aef330b7026892aee9bf85fbe"
-_CHATGPT_CLIENT_BUILD = "9758774"
-_STRIPE_VERSION = "2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1"
-_STRIPE_RUNTIME_VERSION = "b0f5e7abe5"
+_DEFAULT_STRIPE_VERSION = (
+    "2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1"
+)
+_DEFAULT_STRIPE_RUNTIME_VERSION = "b0f5e7abe5"
 
 
 def extract_attestation(html: str) -> str:
@@ -37,8 +38,16 @@ def extract_attestation(html: str) -> str:
     return ""
 
 
-def attestation_from_env() -> str:
-    for key in ("MIN_GCASH_ATTESTATION", "MIN_OAICS_ATTESTATION", "PAYRAIL_ATTESTATION"):
+def attestation_from_env(rail_id: str = "", override: str = "") -> str:
+    """Resolve attestation: per-request override > PAYRAIL_ATTESTATION_<RAIL> > global env."""
+    if override and "." in str(override).strip():
+        return str(override).strip()
+    rid = str(rail_id or "").strip().upper()
+    keys = []
+    if rid:
+        keys.append(f"PAYRAIL_ATTESTATION_{rid}")
+    keys.extend(("PAYRAIL_ATTESTATION", "MIN_OAICS_ATTESTATION", "MIN_GCASH_ATTESTATION"))
+    for key in keys:
         value = str(os.environ.get(key) or "").strip()
         if value and "." in value:
             return value
@@ -49,7 +58,6 @@ def jwt_account_id(token: str) -> str:
     try:
         payload = str(token or "").split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        import base64
         claims = json.loads(base64.urlsafe_b64decode(payload))
         auth = claims.get("https://api.openai.com/auth") or {}
         return str(auth.get("chatgpt_account_id") or "").strip() if isinstance(auth, dict) else ""
@@ -57,23 +65,75 @@ def jwt_account_id(token: str) -> str:
         return ""
 
 
-def apply_runtime_fingerprint(confirm_form: dict[str, str]) -> None:
-    """Inject HAR-proven Stripe.js anti-bot fields (not bound to cs/time)."""
-    for key in ("js_checksum", "rv_timestamp"):
-        value = str(os.environ.get("PAYRAIL_STRIPE_" + key.upper()) or "").strip()
+def _env_with_rail(base_key: str, rail_id: str = "") -> str:
+    rid = str(rail_id or "").strip().upper()
+    if rid:
+        val = str(os.environ.get(f"{base_key}_{rid}") or "").strip()
+        if val:
+            return val
+    return str(os.environ.get(base_key) or "").strip()
+
+
+def apply_runtime_fingerprint(
+    confirm_form: dict[str, str],
+    *,
+    rail_id: str = "",
+    overrides: dict[str, Any] | None = None,
+) -> None:
+    """Inject Stripe.js anti-bot fields: per-request overrides > per-rail env > global env > default."""
+    ov = overrides if isinstance(overrides, dict) else {}
+
+    for field, ov_key, env_key in (
+        ("js_checksum", "stripe_js_checksum", "PAYRAIL_STRIPE_JS_CHECKSUM"),
+        ("rv_timestamp", "stripe_rv_timestamp", "PAYRAIL_STRIPE_RV_TIMESTAMP"),
+    ):
+        value = str(ov.get(ov_key) or ov.get(field) or _env_with_rail(env_key, rail_id) or "").strip()
         if value:
-            confirm_form[key] = value
-    confirm_form["version"] = str(os.environ.get("PAYRAIL_STRIPE_RUNTIME_VERSION") or _STRIPE_RUNTIME_VERSION).strip()
-    confirm_form["_stripe_version"] = str(os.environ.get("PAYRAIL_STRIPE_VERSION") or _STRIPE_VERSION).strip()
+            confirm_form[field] = value
+
+    version = str(
+        ov.get("stripe_runtime_version")
+        or _env_with_rail("PAYRAIL_STRIPE_RUNTIME_VERSION", rail_id)
+        or confirm_form.get("version")
+        or _DEFAULT_STRIPE_RUNTIME_VERSION
+    ).strip()
+    if version:
+        confirm_form["version"] = version
+
+    stripe_ver = str(
+        ov.get("stripe_version")
+        or _env_with_rail("PAYRAIL_STRIPE_VERSION", rail_id)
+        or confirm_form.get("_stripe_version")
+        or _DEFAULT_STRIPE_VERSION
+    ).strip()
+    if stripe_ver:
+        confirm_form["_stripe_version"] = stripe_ver
 
 
-def extract_gopay_redirect(payload: Any) -> str:
+def extract_redirect_candidate(payload: Any, spec: Any = None) -> str:
+    """Extract a payment redirect URL for any rail spec from an OAICS/custom response."""
     try:
         text = json.dumps(payload, ensure_ascii=False) if not isinstance(payload, str) else payload
     except Exception:
         text = str(payload or "")
+    if spec is not None and getattr(spec, "url_patterns", None):
+        for pat in spec.url_patterns:
+            m = re.search(pat, text, re.I)
+            if m:
+                return m.group(0)
     match = _PM_REDIRECT_RE.search(text) or _MIDTRANS_REDIRECT_RE.search(text) or _MIDTRANS_ANY_RE.search(text)
-    return match.group(0) if match else ""
+    if match:
+        return match.group(0)
+    for m in _GENERIC_URL_RE.finditer(text):
+        u = m.group(0)
+        if not u.startswith("https://chatgpt.com/"):
+            return u
+    return ""
+
+
+def extract_gopay_redirect(payload: Any) -> str:
+    """Backwards-compatible alias for extract_redirect_candidate."""
+    return extract_redirect_candidate(payload, None)
 
 
 def meta_refresh_target(html: str) -> str:

@@ -159,24 +159,51 @@ def generate_billing_identity(country: str, seed: str | None = None) -> BillingI
     )
 
 
-def env_billing_identity(country: str, env_prefix: str) -> BillingIdentity:
-    """Build identity from env vars with autofill fallback.
+def env_billing_identity(
+    country: str,
+    env_prefix: str,
+    *,
+    overrides: dict | None = None,
+    seed: str | None = None,
+) -> BillingIdentity:
+    """Build identity from per-request overrides, env vars, and autofill fallback.
 
-    Precedence: explicit env vars (e.g. UPI_BILLING_NAME) > autofill.
+    Precedence: explicit overrides dict > env vars (e.g. UPI_BILLING_NAME) > autofill.
+    Works for any ISO country even if not in the built-in autofill table.
     """
-    cc = (country or "IN").upper()
-    autofill = generate_billing_identity(cc)
+    ov = overrides if isinstance(overrides, dict) else {}
+    cc = str(ov.get("country") or country or "IN").strip().upper()
+    if cc in _GEO:
+        autofill = generate_billing_identity(cc, seed=seed)
+    else:
+        autofill = BillingIdentity(
+            name="Alex Taylor",
+            line1="100 Main Street",
+            city="Capital City",
+            state="",
+            postal="10001",
+            country=cc,
+            phone="",
+        )
 
-    def _env(suffix: str, fallback: str) -> str:
-        val = os.environ.get(f"{env_prefix}{suffix}", "").strip()
-        return val or fallback
+    def _pick(key: str, suffix: str, fallback: str) -> str:
+        raw_ov = ov.get(key)
+        if raw_ov is not None and str(raw_ov).strip():
+            return str(raw_ov).strip()
+        for prefix in (env_prefix, "PAYRAIL_BILLING_"):
+            if not prefix:
+                continue
+            val = os.environ.get(f"{prefix}{suffix}", "").strip()
+            if val:
+                return val
+        return fallback
 
     return BillingIdentity(
-        name=_env("NAME", autofill.name),
-        line1=_env("LINE1", autofill.line1),
-        city=_env("CITY", autofill.city),
-        state=_env("STATE", autofill.state),
-        postal=_env("POSTAL", autofill.postal),
+        name=_pick("name", "NAME", autofill.name),
+        line1=_pick("line1", "LINE1", autofill.line1),
+        city=_pick("city", "CITY", autofill.city),
+        state=_pick("state", "STATE", autofill.state),
+        postal=_pick("postal", "POSTAL", _pick("postal_code", "POSTAL_CODE", autofill.postal)),
         country=cc,
-        phone=_env("PHONE", autofill.phone),
+        phone=_pick("phone", "PHONE", autofill.phone),
     )

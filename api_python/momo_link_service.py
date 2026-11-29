@@ -19,12 +19,19 @@ def resolve_momo_proxy() -> str:
     return engine.resolve_rail_proxy("momo")
 
 
-def extract_momo_link(access_token: str, proxy: str | None = None, *, job_id: str = "", on_step: Any = None) -> dict[str, Any]:
+def extract_momo_link(
+    access_token: str,
+    proxy: str | None = None,
+    *,
+    job_id: str = "",
+    on_step: Any = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Extract a MoMo payment link synchronously (CLI / library use)."""
-    proxy_url = str(proxy or resolve_momo_proxy() or "").strip()
+    proxy_url = str(proxy or (options or {}).get("proxy") or resolve_momo_proxy() or "").strip()
     if not proxy_url:
         raise RuntimeError("proxy is required for momo extraction (MOMO_LINK_PROXY or a region-rewritable base proxy)")
-    return engine.extract_upi_link(access_token, proxy_url, job_id=job_id, on_step=on_step, spec=MOMO_SPEC)
+    return engine.extract_upi_link(access_token, proxy_url, job_id=job_id, on_step=on_step, spec=MOMO_SPEC, options=options)
 
 
 class MomoRail:

@@ -330,9 +330,16 @@ def _proxy_with_fresh_sid(proxy: str) -> str:
     proxy = str(proxy or '').strip()
     if not proxy:
         return proxy
+    token = uuid.uuid4().hex[:8]
+    if '$RAND' in proxy or '{rand}' in proxy or '{sid}' in proxy:
+        return proxy.replace('$RAND', token).replace('{rand}', token).replace('{sid}', token)
     if re.search('sid-[^-:@]*-t-', proxy):
-        return re.sub('sid-[^-:@]*-t-', f'sid-{uuid.uuid4().hex[:8]}-t-', proxy)
-    return re.sub('sid-[A-Za-z0-9_-]+', f'sid-{uuid.uuid4().hex[:8]}', proxy)
+        return re.sub('sid-[^-:@]*-t-', f'sid-{token}-t-', proxy)
+    if re.search('sid-[A-Za-z0-9_-]+', proxy):
+        return re.sub('sid-[A-Za-z0-9_-]+', f'sid-{token}', proxy)
+    if re.search('sess(?:ion|id)[-_][A-Za-z0-9]+', proxy, re.I):
+        return re.sub(r'(sess(?:ion|id)[-_])[A-Za-z0-9]+', rf'\g<1>{token}', proxy, flags=re.I)
+    return proxy
 
 def _infer_fail_stage(steps: list[dict[str, str]], error: str) -> str:
     err = str(error or '').lower()
@@ -412,25 +419,27 @@ def resolve_upi_proxy() -> str:
             return val
     return DEFAULT_LOCAL_PROXY
 
-def resolve_rail_proxy(rail_id: str) -> str:
+def resolve_rail_proxy(rail_id: str, *, spec: Any = None) -> str:
     _load_env_file()
-    try:
-        from .rail_specs import get_spec
-    except ImportError:
-        from rail_specs import get_spec
-    spec = get_spec(rail_id)
-    rid = spec.rail_id.upper()
+    if spec is None:
+        try:
+            from .rail_specs import SPECS, get_spec
+        except ImportError:
+            from rail_specs import SPECS, get_spec
+        rid_lower = str(rail_id or '').strip().lower()
+        spec = SPECS.get(rid_lower) or (get_spec(rail_id) if rid_lower in SPECS else None)
+    rid = (spec.rail_id if spec is not None else str(rail_id or 'custom')).upper()
+    country = spec.country if spec is not None else ''
     candidates = [f'PAYRAIL_PROXY_{rid}']
-    if spec.proxy_env_var:
+    if spec is not None and spec.proxy_env_var:
         candidates.append(spec.proxy_env_var)
+    else:
+        candidates.append(f'{rid}_LINK_PROXY')
     candidates.extend(['PAYRAIL_PROXY', 'UPI_LINK_PROXY', 'OPENAI_PAY_DEFAULT_PROXY'])
-    for idx, key in enumerate(candidates):
-        val = str(os.environ.get(key) or '').strip()
+    for val in (str(os.environ.get(key) or '').strip() for key in candidates):
         if not val:
             continue
-        # Dedicated rail-specific env var -> ensure country tag matches if rewritable, else use as-is
-        # Shared fallback (PAYRAIL_PROXY / UPI_LINK_PROXY) -> rewrite region when rewritable
-        rewritten = proxy_for_region(val, spec.country)
+        rewritten = proxy_for_region(val, country) if country else val
         return rewritten or val
     return DEFAULT_LOCAL_PROXY
 
@@ -498,11 +507,15 @@ def proxy_for_region(proxy: str, region: str) -> str:
     region = str(region or '').strip()
     if not proxy or not region:
         return proxy
+    if '$COUNTRY' in proxy or '{country}' in proxy or '{cc}' in proxy:
+        return proxy.replace('$COUNTRY', region.upper()).replace('{country}', region.lower()).replace('{cc}', region.lower())
     # DataImpulse-style gateway: __cr.<cc> or cr.<cc> country selector
     if re.search(r'(?:__cr\.|(?:^|;)cr\.)[A-Za-z]{2}', proxy):
         return re.sub(r'(__cr\.|(?:^|;)cr\.)[A-Za-z]{2}', rf'\g<1>{region.lower()}', proxy)
     region_val = region.lower() if _uses_lowercase_proxy_region(proxy) else region.upper()
     rewritten = re.sub('region-[A-Za-z]{2}', f'region-{region_val}', proxy)
+    if rewritten == proxy and re.search(r'(?i)(?:^|[-_;:])country[-_][A-Za-z]{2}(?=$|[-_;:@/])', proxy):
+        rewritten = re.sub(r'(?i)((?:^|[-_;:])country[-_])[A-Za-z]{2}(?=$|[-_;:@/])', rf'\g<1>{region_val}', proxy)
     if region.upper() != 'JP':
         rewritten = re.sub('-st-[^-:@]+-sid-', '-sid-', rewritten)
     return rewritten
@@ -1078,12 +1091,28 @@ def _confirm_requires_approval(payload: dict) -> bool:
 def _chatgpt_success_return_url(cs_id: str, processor_entity: str) -> str:
     return f'https://chatgpt.com/checkout/success?processor_entity={processor_entity}&checkout_session_id={cs_id}'
 
-def _stripe_confirm_return_url(cs_id: str, processor_entity: str, stripe_hosted_url: str, *, rail_id: str='') -> str:
+def _stripe_confirm_return_url(
+    cs_id: str,
+    processor_entity: str,
+    stripe_hosted_url: str,
+    *,
+    rail_id: str = '',
+    return_url_host: str = '',
+) -> str:
     hosted = stripe_hosted_url.strip() or f'https://checkout.stripe.com/c/pay/{cs_id}'
-    if rail_id == 'gopay' and hosted.startswith('https://checkout.stripe.com'):
-        hosted = 'https://pay.openai.com' + hosted[len('https://checkout.stripe.com'):]
+    target_host = str(return_url_host or '').strip()
+    if not target_host and rail_id:
+        try:
+            from .rail_specs import SPECS
+        except ImportError:
+            from rail_specs import SPECS
+        sp = SPECS.get(rail_id.lower())
+        if sp is not None:
+            target_host = sp.resolve_return_url_host()
+    if target_host and hosted.startswith('https://checkout.stripe.com'):
+        hosted = f'https://{target_host}' + hosted[len('https://checkout.stripe.com'):]
     parsed = urlparse(hosted)
-    if parsed.hostname not in ('pay.openai.com', 'checkout.stripe.com'):
+    if parsed.hostname not in ('pay.openai.com', 'checkout.stripe.com', target_host):
         return hosted
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     if 'success_return_url' not in query:
@@ -1100,13 +1129,22 @@ def _stripe_init_form(stripe_pk: str, spec: Any=None) -> dict[str, str]:
     form['browser_timezone'] = spec.timezone if spec is not None else 'Asia/Kolkata'
     return form
 
-def extract_upi_link(access_token: str, proxy: str | None=None, *, job_id: str='', on_step: Any=None, spec: Any=None) -> dict[str, Any]:
+def extract_upi_link(
+    access_token: str,
+    proxy: str | None = None,
+    *,
+    job_id: str = '',
+    on_step: Any = None,
+    spec: Any = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
         from .rail_specs import UPI_SPEC
     except ImportError:
         from rail_specs import UPI_SPEC
-    spec = spec or UPI_SPEC
-    proxy_url = str(proxy or resolve_rail_proxy(spec.rail_id) or '').strip()
+    opts = dict(options or {})
+    spec = (spec or UPI_SPEC).with_overrides(opts)
+    proxy_url = str(proxy or opts.get('proxy') or resolve_rail_proxy(spec.rail_id) or '').strip()
     if not proxy_url:
         raise RuntimeError(f'proxy is required for {spec.rail_id} extraction')
     raw_session = str(access_token or '').strip()
@@ -1131,7 +1169,7 @@ def extract_upi_link(access_token: str, proxy: str | None=None, *, job_id: str='
             step('rebuild checkout', 'info', f'attempt {attempt}/{MAX_REBUILD_ATTEMPTS}')
         client = UpiHttpClient(proxy_url, region=spec.country, accept_language=spec.accept_language, locale=spec.browser_locale)
         try:
-            result = _run_upi_attempt(client, token, step, steps, spec=spec)
+            result = _run_upi_attempt(client, token, step, steps, spec=spec, options=opts)
             result['steps'] = steps
             return result
         except Exception as exc:
@@ -1179,16 +1217,44 @@ def _pool_approve_attempt(
             pass
 
 
+def _resolve_pool_config(spec: Any, options: dict[str, Any] | None = None) -> tuple[int, int]:
+    opts = options if isinstance(options, dict) else {}
+    rid = str(getattr(spec, 'rail_id', '') or '').strip().upper()
+
+    def _pick_int(opt_key: str, env_base: str) -> int:
+        raw = opts.get(opt_key)
+        if raw is not None and str(raw).strip() != '':
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                pass
+        for key in ((f'{env_base}_{rid}', env_base) if rid else (env_base,)):
+            env_val = str(os.environ.get(key) or '').strip()
+            if env_val:
+                try:
+                    return max(0, int(env_val))
+                except ValueError:
+                    pass
+        return 0
+
+    keep = min(_pick_int('pool_keep', 'PAYRAIL_APPROVE_POOL_KEEP'), 50)
+    total = min(_pick_int('pool_max', 'PAYRAIL_APPROVE_POOL_MAX'), 2000)
+    return keep, total
+
+
 def _approve_pool(
-    headers: dict, approve_body: dict, approve_proxy: str, spec: Any, step: Any,
+    headers: dict,
+    approve_body: dict,
+    approve_proxy: str,
+    spec: Any,
+    step: Any,
+    *,
+    options: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Fire concurrent approve shots across fresh proxy SIDs until one is approved."""
-    keep = max(0, int(os.environ.get('PAYRAIL_APPROVE_POOL_KEEP', '0') or 0))
-    total = max(0, int(os.environ.get('PAYRAIL_APPROVE_POOL_MAX', '0') or 0))
+    keep, total = _resolve_pool_config(spec, options)
     if keep <= 1 or total <= 0:
         return False, ''
-    keep = min(keep, 50)
-    total = min(total, 2000)
     step('approve pool', 'info', f'concurrency={keep}; max={total}; proxy={_mask_proxy_summary(approve_proxy)}')
     base_headers = _target_headers(headers, '/backend-api/payments/checkout/approve', f'https://chatgpt.com/checkout/{approve_body.get("processor_entity", "")}/{approve_body.get("checkout_session_id", "")}')
     fired = 0
@@ -1214,23 +1280,40 @@ def _approve_pool(
     return False, last_detail
 
 
-def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[dict[str, str]], *, spec: Any) -> dict[str, Any]:
+def _run_upi_attempt(
+    client: UpiHttpClient,
+    token: str,
+    step: Any,
+    steps: list[dict[str, str]],
+    *,
+    spec: Any,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    opts = dict(options or {})
     india_base = client.base_proxy
     checkout_proxy = proxy_for_region(india_base, spec.country) or india_base
     headers = _chatgpt_headers(client, token)
     step('browser fingerprint', 'ok', f'{spec.country} chrome TLS={client.impersonate}; ua=Chrome/{client.chrome_full}; locale={client.locale}; did={client.device_id[:8]}')
     _human_pause('short')
-    checkout_body = spec.checkout_body()
+    checkout_body = spec.checkout_body(
+        plan_name=str(opts.get('plan_name') or '').strip() or None,
+        ui_mode=str(opts.get('checkout_ui_mode') or '').strip(),
+    )
     ch = dict(headers)
     ch['x-openai-target-path'] = '/backend-api/payments/checkout'
     ch['x-openai-target-route'] = '/backend-api/payments/checkout'
     ch.update(_sentinel_checkout_headers(client))
     # webDeploymentAttestation — deployment-level proof exposed in chatgpt.com HTML (~1h valid)
     try:
-        from .gopay_runtime import attestation_from_env, extract_attestation, jwt_account_id as _rt_account_id
-        _att = attestation_from_env()
+        try:
+            from .gopay_runtime import attestation_from_env, extract_attestation, jwt_account_id as _rt_account_id
+        except ImportError:
+            from gopay_runtime import attestation_from_env, extract_attestation, jwt_account_id as _rt_account_id
+        _att = attestation_from_env(spec.rail_id, str(opts.get('attestation') or '').strip())
         if not _att:
-            _ws, _wtext, _ = client.request('GET', f'https://chatgpt.com/?promo_campaign={checkout_body.get("promo_campaign", {}).get("promo_campaign_id", "")}', headers={'accept': 'text/html,application/xhtml+xml', 'user-agent': client.ua}, proxy=checkout_proxy)
+            _promo_q = (checkout_body.get('promo_campaign') or {}).get('promo_campaign_id') or ''
+            _warm_url = f'https://chatgpt.com/?promo_campaign={_promo_q}' if _promo_q else 'https://chatgpt.com/'
+            _ws, _wtext, _ = client.request('GET', _warm_url, headers={'accept': 'text/html,application/xhtml+xml', 'user-agent': client.ua}, proxy=checkout_proxy)
             _att = extract_attestation(_wtext)
         if _att:
             ch['oai-web-deployment-attestation'] = _att
@@ -1248,30 +1331,45 @@ def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[d
     stripe_pk = _first_string(checkout, ['publishable_key']) or ''
     step('checkout', 'ok', f'{spec.country} bootstrap cs={cs_id}')
 
-    # OAICS sessions do not implement Stripe payment_pages/{id}/init — use the
-    # ChatGPT custom_payment_method/start endpoint directly (GoPay / amount=0).
+    # OAICS sessions do not implement Stripe payment_pages/{id}/init — invoke the
+    # ChatGPT custom_payment_method/start endpoint parameterized by the active RailSpec.
     if cs_id.startswith('oaics_'):
-        from .gopay_runtime import extract_gopay_redirect
+        try:
+            from .gopay_runtime import expected_amount_minor, extract_redirect_candidate
+        except ImportError:
+            from gopay_runtime import expected_amount_minor, extract_redirect_candidate
+        custom_method_id = spec.resolve_custom_method_id(str(opts.get('custom_method_id') or ''))
+        expected_oaics_amount = 0 if spec.resolve_promo_campaign() else int(opts.get('expected_amount') or 0)
         start_body = {
             'checkout_session_id': cs_id,
             'processor_entity': processor_entity,
-            'payment_method_type': 'gopay',
-            'custom_payment_method_type_id': 'gopay',
-            'amount': 0,
-            'amount_minor': 0,
-            'expected_amount': 0,
-            'currency': 'idr',
+            'payment_method_type': spec.payment_method_type,
+            'custom_payment_method_type_id': custom_method_id,
+            'amount': expected_oaics_amount,
+            'amount_minor': expected_oaics_amount,
+            'expected_amount': expected_oaics_amount,
+            'currency': spec.currency.lower(),
         }
         start_headers = _target_headers(headers, '/backend-api/payments/checkout/custom_payment_method/start', f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}')
         start_headers.update(_sentinel_checkout_headers(client))
+        if ch.get('oai-web-deployment-attestation'):
+            start_headers['oai-web-deployment-attestation'] = ch['oai-web-deployment-attestation']
+        if ch.get('ChatGPT-Account-Id'):
+            start_headers['ChatGPT-Account-Id'] = ch['ChatGPT-Account-Id']
         st, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/custom_payment_method/start', headers=start_headers, json_body=start_body, proxy=checkout_proxy)
         started = _json_or_error(st, text, 'oaics custom_payment_method/start')
-        redirect = extract_gopay_redirect(started)
-        if not redirect:
+        oaics_due = expected_amount_minor(started)
+        amount_max = spec.resolve_amount_max()
+        if amount_max is not None and oaics_due is not None and oaics_due > amount_max:
+            raise RuntimeError(f'{spec.rail_id} oaics amount policy failed: amount={oaics_due}')
+        raw_redirect = _extract_redirect_url(started, spec) or extract_redirect_candidate(started, spec)
+        if not raw_redirect:
             raise RuntimeError(f'oaics start returned no redirect: {text[:240]}')
-        steps.append({'name': 'provider redirect', 'status': 'ok', 'detail': redirect})
-        return {'success': True, 'ok': True, 'long_url': redirect, 'cs_id': cs_id,
-                'billing_country': spec.country, 'currency': spec.currency, 'amount': 0,
+        long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
+        steps.append({'name': 'provider redirect', 'status': 'ok', 'detail': long_url})
+        return {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id,
+                'billing_country': spec.country, 'currency': spec.currency,
+                'amount': oaics_due if oaics_due is not None else expected_oaics_amount,
                 'rail_id': spec.rail_id, 'steps': steps}
 
     _human_pause('med')
@@ -1302,8 +1400,9 @@ def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[d
         or bootstrap_amount != 0
     )
     if needs_promo_update:
-        vn_client = _spawn_region_client(india_base, promo_region, promotion=True)
-        promotion_proxy = vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region)
+        promo_override = str(opts.get('promotion_proxy') or '').strip()
+        vn_client = _spawn_region_client(promo_override or india_base, promo_region, promotion=True)
+        promotion_proxy = promo_override or vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region)
         promo_headers = _chatgpt_headers(vn_client, token, promotion=True)
         step(f'{promo_region} promo fingerprint', 'ok', f'{promo_region} chrome TLS={vn_client.impersonate}; locale={vn_client.locale}; did={vn_client.device_id[:8]}; proxy={_mask_proxy_summary(promotion_proxy)}')
         _human_pause('short')
@@ -1324,13 +1423,28 @@ def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[d
         client.close()
         india = _spawn_region_client(india_base, spec.country, fresh_sid=True, accept_language=spec.accept_language, locale=spec.browser_locale)
         try:
-            return _run_upi_india_phase(india, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec)
+            return _run_upi_india_phase(india, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec, options=opts)
         finally:
             india.close()
     referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
-    return _run_upi_india_phase(client, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec)
+    return _run_upi_india_phase(client, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec, options=opts)
 
-def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps: list[dict[str, str]], cs_id: str, processor_entity: str, stripe_pk: str, stripe_init: Any, referer: str, india_base: str, spec: Any) -> dict[str, Any]:
+def _run_upi_india_phase(
+    client: UpiHttpClient,
+    *,
+    token: str,
+    step: Any,
+    steps: list[dict[str, str]],
+    cs_id: str,
+    processor_entity: str,
+    stripe_pk: str,
+    stripe_init: Any,
+    referer: str,
+    india_base: str,
+    spec: Any,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    opts = dict(options or {})
     provider_proxy = client.base_proxy or proxy_for_region(india_base, spec.country) or india_base
     approve_proxy = proxy_for_region(india_base, spec.country) or provider_proxy
     headers = _chatgpt_headers(client, token)
@@ -1347,7 +1461,8 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     step(f'{spec.country} reentry Stripe init', 'ok', f'amount={amount}')
     _human_pause('med')
     email = _jwt_email(token)
-    billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix)
+    billing_overrides = opts.get('billing') if isinstance(opts.get('billing'), dict) else None
+    billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides)
     taxes_body = {'checkout_session_id': cs_id, 'checkout_email': email, 'billing_country': spec.country, 'billing_name': billing.name, 'currency': spec.currency, 'tax_id': None, 'processor_entity': processor_entity, 'billing_address': {'line1': billing.line1, 'city': billing.city, 'state': billing.state, 'country': spec.country, 'postal_code': billing.postal}}
     client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/taxes', headers=_target_headers(headers, '/backend-api/payments/checkout/taxes', referer), json_body=taxes_body, proxy=provider_proxy)
     step(f'{spec.rail_id} ChatGPT taxes', 'ok', f'country={spec.country}')
@@ -1421,10 +1536,14 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     _human_pause('long')
     sid = uuid.uuid4().hex
     checkout_config_id = tax_region_config_id or _first_string(init, ['config_id'])
-    confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', ''), rail_id=spec.rail_id), '_stripe_version': STRIPE_VERSION, 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'version': STRIPE_RUNTIME_VERSION, 'init_checksum': _first_string(init, ['init_checksum']), 'elements_session_client[session_id]': elements_session_id, 'elements_session_client[stripe_js_id]': stripe_js_id, 'elements_session_client[locale]': (spec.browser_locale or 'en').split('-')[0], 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[is_aggregation_expected]': 'false', 'client_attribution_metadata[client_session_id]': stripe_js_id, 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[elements_session_id]': elements_session_id, 'client_attribution_metadata[elements_session_config_id]': elements_config_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': checkout_config_id, 'link_brand': 'link'}
+    return_url_host = spec.resolve_return_url_host(str(opts.get('return_url_host') or ''))
+    confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', ''), rail_id=spec.rail_id, return_url_host=return_url_host), '_stripe_version': STRIPE_VERSION, 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'version': STRIPE_RUNTIME_VERSION, 'init_checksum': _first_string(init, ['init_checksum']), 'elements_session_client[session_id]': elements_session_id, 'elements_session_client[stripe_js_id]': stripe_js_id, 'elements_session_client[locale]': (spec.browser_locale or 'en').split('-')[0], 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[is_aggregation_expected]': 'false', 'client_attribution_metadata[client_session_id]': stripe_js_id, 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[elements_session_id]': elements_session_id, 'client_attribution_metadata[elements_session_config_id]': elements_config_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': checkout_config_id, 'link_brand': 'link'}
     try:
-        from .gopay_runtime import apply_runtime_fingerprint
-        apply_runtime_fingerprint(confirm_form)
+        try:
+            from .gopay_runtime import apply_runtime_fingerprint
+        except ImportError:
+            from gopay_runtime import apply_runtime_fingerprint
+        apply_runtime_fingerprint(confirm_form, rail_id=spec.rail_id, overrides=opts)
     except ImportError:
         pass
     st, text, _ = client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}/confirm', headers=_stripe_headers(client), form=confirm_form, proxy=provider_proxy)
@@ -1442,7 +1561,7 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
         approved = False
         last_approve_detail = ''
 
-        pool_hit, pool_detail = _approve_pool(headers, approve_body, approve_proxy, spec, step)
+        pool_hit, pool_detail = _approve_pool(headers, approve_body, approve_proxy, spec, step, options=opts)
         last_approve_detail = pool_detail
         poll_ctx = {'elements_session_id': elements_session_id, 'stripe_js_id': stripe_js_id, 'locale': (spec.browser_locale or 'en').split('-')[0]}
         if pool_hit:
@@ -1450,7 +1569,7 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
             if polled:
                 stripe_redirect = polled
                 approved = True
-                step('approve pool redirect', 'ok', 'midtrans redirect materialized')
+                step('approve pool redirect', 'ok', f'{spec.rail_id} redirect materialized')
             else:
                 step('approve pool redirect', 'warn', 'approved but redirect not ready; falling back to sequential retry')
 
@@ -1574,13 +1693,23 @@ def _resolve_external_redirect(client: UpiHttpClient, redirect_url: str, provide
         break
     return ''
 
-def _run_job(job_id: str, access_token: str, proxy: str, user_id: str, *, spec: Any=None) -> None:
+def _run_job(
+    job_id: str,
+    access_token: str,
+    proxy: str,
+    user_id: str,
+    *,
+    spec: Any = None,
+    options: dict[str, Any] | None = None,
+) -> None:
     from .upi_link_admin_service import finalize_upi_link_record
     from .portal_tools_service import sanitize_upi_extract_message
     from .rail_specs import UPI_SPEC
-    spec = spec or UPI_SPEC
+    opts = dict(options or {})
+    spec = (spec or UPI_SPEC).with_overrides(opts)
     promo_region = spec.resolve_promotion_region()
-    promo_proxy = resolve_upi_promotion_proxy(proxy, promotion_region=promo_region) if promo_region else ''
+    promo_override = str(opts.get('promotion_proxy') or '').strip()
+    promo_proxy = (promo_override or resolve_upi_promotion_proxy(proxy, promotion_region=promo_region)) if promo_region else ''
     debug_ctx = {
         'rail_id': spec.rail_id,
         'checkout_region': spec.country,
@@ -1605,7 +1734,7 @@ def _run_job(job_id: str, access_token: str, proxy: str, user_id: str, *, spec: 
         if existing and str(existing.get('status') or '') != 'processing':
             return
         _queue_set_active(job_id)
-        output = extract_upi_link(access_token, proxy=proxy, job_id=job_id, on_step=step_hook, spec=spec)
+        output = extract_upi_link(access_token, proxy=proxy, job_id=job_id, on_step=step_hook, spec=spec, options=opts)
         steps = output.get('steps') or steps_snapshot
         finalize_upi_link_record(job_id, status='completed', rail_id=spec.rail_id, long_url=str(output.get('long_url') or '').strip(), currency=str(output.get('currency') or spec.currency), result_message='', steps_json=json.dumps(steps, ensure_ascii=False), debug_json=json.dumps({**debug_ctx, 'amount': output.get('amount')}, ensure_ascii=False), amount=output.get('amount'))
         _write_debug_artifact(job_id, {'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'completed', 'steps': steps, 'debug': debug_ctx, 'output': output, 'updated_at': time.time()})
@@ -1622,54 +1751,71 @@ def _run_job(job_id: str, access_token: str, proxy: str, user_id: str, *, spec: 
         _release_extract_slot(lock_fd)
         _queue_unregister(job_id)
 
-def start_rail_extract(rail_id: str, access_token: str, *, user_id: str='', proxy: str='') -> dict[str, Any]:
+def start_rail_extract(
+    rail_id: str,
+    access_token: str,
+    *,
+    user_id: str = '',
+    proxy: str = '',
+    spec: Any = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from .upi_link_admin_service import insert_upi_link_record
     from .rail_specs import get_spec
-    spec = get_spec(rail_id)
+    opts = dict(options or {})
+    base_spec = spec if spec is not None else get_spec(rail_id)
+    effective_spec = base_spec.with_overrides(opts)
     raw_session = str(access_token or '').strip()
-    resolved_proxy = str(proxy or resolve_rail_proxy(spec.rail_id) or '').strip()
+    resolved_proxy = str(proxy or opts.get('proxy') or resolve_rail_proxy(effective_spec.rail_id, spec=effective_spec) or '').strip()
     if not resolved_proxy:
-        return {'success': False, 'error': f'proxy is required for {spec.rail_id} extraction ({spec.proxy_env_var or "PAYRAIL_PROXY"})'}
-    token = resolve_upi_access_token(raw_session, resolved_proxy, region=spec.country)
+        return {'success': False, 'error': f'proxy is required for {effective_spec.rail_id} extraction ({effective_spec.proxy_env_var or "PAYRAIL_PROXY"})'}
+    token = resolve_upi_access_token(raw_session, resolved_proxy, region=effective_spec.country)
     if not token:
         return {'success': False, 'error': 'Please paste a valid accessToken or session JSON'}
     email = _jwt_email(token)
-    promo_campaign = spec.resolve_promo_campaign()
-    promo_region = spec.resolve_promotion_region()
+    promo_campaign = effective_spec.resolve_promo_campaign()
+    promo_region = effective_spec.resolve_promotion_region()
+    promo_override = str(opts.get('promotion_proxy') or '').strip()
     promo_state = ''
     if promo_campaign and promo_region:
-        promo_state = _fetch_promo_coupon_state(token, resolved_proxy, coupon=promo_campaign, promo_region=promo_region)
+        promo_state = _fetch_promo_coupon_state(token, promo_override or resolved_proxy, coupon=promo_campaign, promo_region=promo_region)
         try:
-            _assert_upi_promo_eligible(token, resolved_proxy, state=promo_state, rail_id=spec.rail_id)
+            _assert_upi_promo_eligible(token, promo_override or resolved_proxy, state=promo_state, rail_id=effective_spec.rail_id)
         except Exception as exc:
             fail_id = uuid.uuid4().hex
-            insert_upi_link_record(job_id=fail_id, rail_id=spec.rail_id, user_id=user_id, email=email, promo_state=promo_state, currency=spec.currency, status='failed', result_message=str(exc), result_message_raw=str(exc), fail_stage='precheck')
+            insert_upi_link_record(job_id=fail_id, rail_id=effective_spec.rail_id, user_id=user_id, email=email, promo_state=promo_state, currency=effective_spec.currency, status='failed', result_message=str(exc), result_message_raw=str(exc), fail_stage='precheck')
             return {'success': False, 'error': str(exc)}
     job_id = uuid.uuid4().hex
     now = time.time()
-    promo_proxy_masked = _mask_proxy_summary(resolve_upi_promotion_proxy(resolved_proxy, promotion_region=promo_region)) if promo_region else ''
+    promo_proxy_masked = _mask_proxy_summary(promo_override or resolve_upi_promotion_proxy(resolved_proxy, promotion_region=promo_region)) if promo_region else ''
     insert_upi_link_record(
         job_id=job_id,
-        rail_id=spec.rail_id,
+        rail_id=effective_spec.rail_id,
         user_id=user_id,
         email=email,
         promo_state=promo_state,
-        currency=spec.currency,
+        currency=effective_spec.currency,
         status='processing',
         debug_json=json.dumps({
-            'rail_id': spec.rail_id,
-            'checkout_region': spec.country,
+            'rail_id': effective_spec.rail_id,
+            'checkout_region': effective_spec.country,
             'promotion_region': promo_region or '',
-            'proxy': _mask_proxy_summary(proxy_for_region(resolved_proxy, spec.country)),
+            'proxy': _mask_proxy_summary(proxy_for_region(resolved_proxy, effective_spec.country)),
             'promotion_proxy': promo_proxy_masked,
         }, ensure_ascii=False),
     )
-    _set_job({'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'processing', 'user_id': str(user_id or ''), 'error': '', 'output': None, 'created_at': now, 'updated_at': now})
-    threading.Thread(target=_run_job, args=(job_id, raw_session, resolved_proxy, user_id), kwargs={'spec': spec}, daemon=True, name=f'payrail-{spec.rail_id}-{job_id[:8]}').start()
-    return {'success': True, 'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'processing', **get_upi_queue_snapshot(job_id)}
+    _set_job({'job_id': job_id, 'rail_id': effective_spec.rail_id, 'status': 'processing', 'user_id': str(user_id or ''), 'error': '', 'output': None, 'created_at': now, 'updated_at': now})
+    threading.Thread(target=_run_job, args=(job_id, raw_session, resolved_proxy, user_id), kwargs={'spec': effective_spec, 'options': opts}, daemon=True, name=f'payrail-{effective_spec.rail_id}-{job_id[:8]}').start()
+    return {'success': True, 'job_id': job_id, 'rail_id': effective_spec.rail_id, 'status': 'processing', **get_upi_queue_snapshot(job_id)}
 
-def start_upi_link_extract(access_token: str, *, user_id: str='') -> dict[str, Any]:
-    return start_rail_extract('upi', access_token, user_id=user_id)
+def start_upi_link_extract(
+    access_token: str,
+    *,
+    user_id: str = '',
+    proxy: str = '',
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return start_rail_extract('upi', access_token, user_id=user_id, proxy=proxy, options=options)
 
 def get_upi_link_status(job_id: str, *, user_id: str='') -> dict[str, Any]:
     jid = str(job_id or '').strip()

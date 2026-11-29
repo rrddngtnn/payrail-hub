@@ -12,7 +12,14 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
+
+_UNSET: Any = object()
+
+
+def _is_disabled_value(raw: Any) -> bool:
+    return str(raw or "").strip().lower() in ("none", "off", "0", "false", "unlimited")
 
 
 @dataclass(frozen=True)
@@ -46,29 +53,47 @@ class RailSpec:
     proxy_env_var: str = ""
     #: max allowed Stripe minor-unit amount (None = no ceiling enforced)
     amount_policy_max: int | None = None
+    #: optional host rewrite for Stripe confirm return_url (e.g. "pay.openai.com")
+    return_url_host: str = ""
+    #: optional OAICS custom_payment_method_type_id (defaults to payment_method_type)
+    custom_method_id: str = ""
+    #: default checkout UI mode ("custom" or "hosted")
+    checkout_ui_mode: str = "custom"
+    #: whether promo_campaign_id was explicitly overridden at runtime (bypasses env)
+    _promo_explicit: bool = False
+    #: whether promotion_region was explicitly overridden at runtime (bypasses env)
+    _promo_region_explicit: bool = False
+    #: whether amount_policy_max was explicitly overridden at runtime (bypasses env)
+    _amount_max_explicit: bool = False
 
     def display_label(self) -> str:
         return self.label or self.rail_id.upper()
 
     def resolve_promo_campaign(self) -> str | None:
-        env_val = os.environ.get(f"PAYRAIL_PROMO_{self.rail_id.upper()}", "").strip()
-        if env_val.lower() in ("none", "off", "0", "false"):
-            return None
-        return env_val or self.promo_campaign_id
+        if self._promo_explicit:
+            return self.promo_campaign_id
+        for key in (f"PAYRAIL_PROMO_{self.rail_id.upper()}", "PAYRAIL_PROMO"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val:
+                return None if _is_disabled_value(env_val) else env_val
+        return self.promo_campaign_id
 
     def resolve_promotion_region(self) -> str | None:
-        env_val = os.environ.get(f"PAYRAIL_PROMO_REGION_{self.rail_id.upper()}", "").strip()
-        if env_val.lower() in ("none", "off", "0", "false"):
-            return None
-        if env_val:
-            return env_val.upper()
+        if self._promo_region_explicit:
+            return self.promotion_region if self.resolve_promo_campaign() else None
+        for key in (f"PAYRAIL_PROMO_REGION_{self.rail_id.upper()}", "PAYRAIL_PROMO_REGION"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val:
+                return None if _is_disabled_value(env_val) else env_val.upper()
         return self.promotion_region if self.resolve_promo_campaign() else None
 
     def resolve_amount_max(self) -> int | None:
+        if self._amount_max_explicit:
+            return self.amount_policy_max
         for key in (f"PAYRAIL_AMOUNT_MAX_{self.rail_id.upper()}", "PAYRAIL_AMOUNT_MAX"):
             raw = os.environ.get(key, "").strip()
             if raw:
-                if raw.lower() in ("none", "off", "unlimited", "0"):
+                if _is_disabled_value(raw):
                     return None
                 try:
                     return int(raw)
@@ -76,14 +101,100 @@ class RailSpec:
                     pass
         return self.amount_policy_max
 
-    def checkout_body(self, plan_name: str | None = None) -> dict:
+    def resolve_return_url_host(self, override: str = "") -> str:
+        val = str(override or "").strip()
+        if val:
+            return "" if _is_disabled_value(val) else val
+        for key in (f"PAYRAIL_RETURN_URL_HOST_{self.rail_id.upper()}", "PAYRAIL_RETURN_URL_HOST"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val:
+                return "" if _is_disabled_value(env_val) else env_val
+        return self.return_url_host
+
+    def resolve_custom_method_id(self, override: str = "") -> str:
+        val = str(override or "").strip()
+        if val:
+            return val
+        for key in (f"PAYRAIL_CUSTOM_METHOD_ID_{self.rail_id.upper()}", "PAYRAIL_CUSTOM_METHOD_ID"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val:
+                return env_val
+        return self.custom_method_id or self.payment_method_type
+
+    def resolve_checkout_ui_mode(self, override: str = "") -> str:
+        val = str(override or "").strip().lower()
+        if val in ("custom", "hosted"):
+            return val
+        for key in (f"PAYRAIL_CHECKOUT_UI_MODE_{self.rail_id.upper()}", "PAYRAIL_CHECKOUT_UI_MODE"):
+            env_val = os.environ.get(key, "").strip().lower()
+            if env_val in ("custom", "hosted"):
+                return env_val
+        return self.checkout_ui_mode or "custom"
+
+    def with_overrides(self, options: dict[str, Any] | None = None) -> RailSpec:
+        """Return a derived RailSpec with per-request user overrides applied (no global mutation)."""
+        if not options:
+            return self
+        updates: dict[str, Any] = {}
+        cc = str(options.get("country") or "").strip().upper()
+        if cc:
+            updates["country"] = cc
+        cur = str(options.get("currency") or "").strip().upper()
+        if cur:
+            updates["currency"] = cur
+        pmt = str(options.get("payment_method_type") or "").strip().lower()
+        if pmt:
+            updates["payment_method_type"] = pmt
+        locale = str(options.get("browser_locale") or "").strip()
+        if locale:
+            updates["browser_locale"] = locale
+        tz = str(options.get("timezone") or "").strip()
+        if tz:
+            updates["timezone"] = tz
+        al = str(options.get("accept_language") or "").strip()
+        if al:
+            updates["accept_language"] = al
+        if "promo_campaign_id" in options and options["promo_campaign_id"] is not None:
+            raw_p = str(options["promo_campaign_id"]).strip()
+            updates["promo_campaign_id"] = None if (not raw_p or _is_disabled_value(raw_p)) else raw_p
+            updates["_promo_explicit"] = True
+        if "promotion_region" in options and options["promotion_region"] is not None:
+            raw_r = str(options["promotion_region"]).strip()
+            updates["promotion_region"] = None if (not raw_r or _is_disabled_value(raw_r)) else raw_r.upper()
+            updates["_promo_region_explicit"] = True
+        if "amount_max" in options and options["amount_max"] is not None:
+            raw_m = options["amount_max"]
+            if _is_disabled_value(raw_m):
+                updates["amount_policy_max"] = None
+                updates["_amount_max_explicit"] = True
+            else:
+                try:
+                    updates["amount_policy_max"] = int(raw_m)
+                    updates["_amount_max_explicit"] = True
+                except (TypeError, ValueError):
+                    pass
+        if "return_url_host" in options and options["return_url_host"] is not None:
+            raw_h = str(options["return_url_host"]).strip()
+            updates["return_url_host"] = "" if _is_disabled_value(raw_h) else raw_h
+        if "custom_method_id" in options and options["custom_method_id"] is not None:
+            updates["custom_method_id"] = str(options["custom_method_id"]).strip()
+        if "checkout_ui_mode" in options and options["checkout_ui_mode"] is not None:
+            ui = str(options["checkout_ui_mode"]).strip().lower()
+            if ui in ("custom", "hosted"):
+                updates["checkout_ui_mode"] = ui
+        raw_pats = options.get("url_patterns")
+        if isinstance(raw_pats, (list, tuple)) and raw_pats:
+            updates["url_patterns"] = tuple(str(p).strip() for p in raw_pats if str(p).strip())
+        return replace(self, **updates) if updates else self
+
+    def checkout_body(self, plan_name: str | None = None, *, ui_mode: str = "") -> dict:
         plan = (plan_name or os.environ.get("PAYRAIL_PLAN_NAME", "")).strip() or "chatgptplusplan"
         promo = self.resolve_promo_campaign()
         return {
             "entry_point": "all_plans_pricing_modal",
             "plan_name": plan,
             "billing_details": {"country": self.country, "currency": self.currency},
-            "checkout_ui_mode": "custom",
+            "checkout_ui_mode": self.resolve_checkout_ui_mode(ui_mode),
             **({"promo_campaign": {"promo_campaign_id": promo, "is_coupon_from_query_param": False}}
                if promo else {}),
         }
@@ -190,6 +301,7 @@ GOPAY_SPEC = RailSpec(
     accept_language="en-ID,id;q=0.9",
     promo_campaign_id=None,
     promotion_region=None,
+    return_url_host="pay.openai.com",
 )
 
 MOMO_SPEC = RailSpec(
@@ -212,6 +324,53 @@ SPECS: dict[str, RailSpec] = {
     s.rail_id: s
     for s in (UPI_SPEC, IDEAL_SPEC, PIX_SPEC, GOPAY_SPEC, MOMO_SPEC)
 }
+
+_GENERIC_PAYMENT_PATTERNS = (
+    r"https://app\.midtrans\.com/snap/v\d+/redirection/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*paypal\.com/agreements/approve[^\s\"'<>]*",
+    r"https://[^\s\"'<>]*ideal\.nl/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*gcash\.com/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*kakaopay[^\s\"'<>]+",
+    r"https://pm-redirects\.stripe\.com/authorize/[^\s\"'<>]+",
+    r"https://hooks\.stripe\.com/redirect/[^\s\"'<>]+",
+    r"https://payments\.stripe\.com/[^\s\"'<>]+",
+)
+
+
+def build_custom_spec(
+    *,
+    country: str,
+    currency: str,
+    payment_method_type: str,
+    rail_id: str = "custom",
+    options: dict[str, Any] | None = None,
+) -> RailSpec:
+    """Build an ad-hoc RailSpec for any country/currency/payment method without code changes."""
+    cc = str(country or "").strip().upper()
+    cur = str(currency or "").strip().upper()
+    pmt = str(payment_method_type or "").strip().lower()
+    if not (cc and cur and pmt):
+        raise ValueError("custom rail requires country, currency, and payment_method_type")
+    rid = re.sub(r"[^a-z0-9_-]", "", str(rail_id or "custom").strip().lower()) or "custom"
+    base = RailSpec(
+        rail_id=rid,
+        label=f"{pmt.upper()} ({cc}/{cur})",
+        country=cc,
+        currency=cur,
+        payment_method_type=pmt,
+        browser_locale=f"en-{cc}",
+        timezone="UTC",
+        billing_env_prefix=f"{rid.upper()}_BILLING_",
+        proxy_env_var=f"{rid.upper()}_LINK_PROXY",
+        url_patterns=(
+            rf"https://[^\s\"'<>]*{re.escape(pmt)}[^\s\"'<>]*",
+            *_GENERIC_PAYMENT_PATTERNS,
+        ),
+        accept_language=f"en-{cc},en;q=0.9",
+        promo_campaign_id=None,
+        promotion_region=None,
+    )
+    return base.with_overrides(options)
 
 
 def get_spec(rail_id: str) -> RailSpec:

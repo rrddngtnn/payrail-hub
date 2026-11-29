@@ -17,7 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import config as app_config
 from .db import cleanup_database, get_primary_db, init_database
-from .rail_specs import SPECS, get_spec
+from .rail_specs import SPECS, build_custom_spec, get_spec
 from .rails import RAILS, bootstrap_default_rails, get_rail
 from .portal_tools_service import sanitize_upi_extract_message
 from .security import (
@@ -42,6 +42,7 @@ from .upi_link_service import (
     resolve_rail_proxy,
     resolve_upi_promotion_proxy,
     resolve_upi_proxy,
+    start_rail_extract,
 )
 
 
@@ -60,6 +61,31 @@ class LoginBody(BaseModel):
 class ExtractBody(BaseModel):
     access_token: str = Field(min_length=20, max_length=200_000)
     rail: str = Field(default="upi", min_length=1, max_length=32)
+    proxy: str | None = Field(default=None, max_length=512)
+    promotion_proxy: str | None = Field(default=None, max_length=512)
+    country: str | None = Field(default=None, max_length=8)
+    currency: str | None = Field(default=None, max_length=8)
+    payment_method_type: str | None = Field(default=None, max_length=64)
+    custom_method_id: str | None = Field(default=None, max_length=128)
+    plan_name: str | None = Field(default=None, max_length=64)
+    promo_campaign_id: str | None = Field(default=None, max_length=128)
+    promotion_region: str | None = Field(default=None, max_length=16)
+    amount_max: int | str | None = None
+    checkout_ui_mode: str | None = Field(default=None, max_length=16)
+    return_url_host: str | None = Field(default=None, max_length=128)
+    pool_keep: int | None = Field(default=None, ge=0, le=50)
+    pool_max: int | None = Field(default=None, ge=0, le=2000)
+    stripe_js_checksum: str | None = Field(default=None, max_length=2048)
+    stripe_rv_timestamp: str | None = Field(default=None, max_length=2048)
+    stripe_version: str | None = Field(default=None, max_length=256)
+    stripe_runtime_version: str | None = Field(default=None, max_length=64)
+    attestation: str | None = Field(default=None, max_length=4096)
+    billing: dict[str, str] | None = None
+    url_patterns: list[str] | None = None
+
+    def to_options(self) -> dict:
+        data = self.model_dump(exclude={"access_token", "rail"}, exclude_none=True)
+        return {k: v for k, v in data.items() if v != ""}
 
 
 class ModeBody(BaseModel):
@@ -269,21 +295,39 @@ async def extract(request: Request, body: ExtractBody):
         raise HTTPException(status_code=503, detail="Extraction is under maintenance")
     bootstrap_default_rails()
     rail_id = body.rail.strip().lower()
-    if rail_id not in RAILS:
-        raise HTTPException(status_code=400, detail=f"Unsupported rail: {rail_id}")
-    spec = get_spec(rail_id)
-    rail_service = get_rail(rail_id)
-    proxy = resolve_rail_proxy(rail_id)
+    options = body.to_options()
+    custom_spec = None
+    if rail_id == "custom":
+        try:
+            custom_spec = build_custom_spec(
+                country=str(options.get("country") or ""),
+                currency=str(options.get("currency") or ""),
+                payment_method_type=str(options.get("payment_method_type") or ""),
+                options=options,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        spec = custom_spec
+        rail_service = None
+    else:
+        if rail_id not in RAILS:
+            raise HTTPException(status_code=400, detail=f"Unsupported rail: {rail_id}")
+        spec = get_spec(rail_id).with_overrides(options)
+        rail_service = get_rail(rail_id)
+
+    user_proxy = str(options.get("proxy") or "").strip()
+    proxy = user_proxy or resolve_rail_proxy(spec.rail_id, spec=spec)
     if not proxy:
         raise HTTPException(status_code=503, detail=f"Proxy for rail '{rail_id}' is not configured")
     promo_region = spec.resolve_promotion_region()
     if promo_region:
-        dedicated_promotion = str(
+        user_promo_proxy = str(options.get("promotion_proxy") or "").strip()
+        dedicated_promotion = user_promo_proxy or str(
             os.environ.get("PAYRAIL_PROMOTION_PROXY")
             or os.environ.get("UPI_LINK_PROMOTION_PROXY")
             or ""
         ).strip()
-        promotion = resolve_upi_promotion_proxy(proxy, promotion_region=promo_region)
+        promotion = user_promo_proxy or resolve_upi_promotion_proxy(proxy, promotion_region=promo_region)
         if not promotion or not dedicated_promotion:
             raise HTTPException(
                 status_code=503,
@@ -294,7 +338,24 @@ async def extract(request: Request, body: ExtractBody):
     raw = body.access_token.strip()
     if not (raw.startswith("{") or raw.startswith("[") or raw.lower().startswith("bearer ") or ("next-auth.session-" in raw and "=" in raw) or raw.count(".") >= 2):
         raise HTTPException(status_code=400, detail="Please paste a Session JSON, cookie export, or valid accessToken")
-    result = await asyncio.to_thread(rail_service.start_extract, raw, user_id=user_id)
+    if custom_spec is not None:
+        result = await asyncio.to_thread(
+            start_rail_extract,
+            custom_spec.rail_id,
+            raw,
+            user_id=user_id,
+            proxy=proxy,
+            spec=custom_spec,
+            options=options,
+        )
+    else:
+        result = await asyncio.to_thread(
+            rail_service.start_extract,
+            raw,
+            user_id=user_id,
+            proxy=proxy,
+            options=options,
+        )
     if not result.get("success"):
         error = sanitize_upi_extract_message(result.get("error")) or "Failed to create job"
         raise HTTPException(status_code=400, detail=error)
