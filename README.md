@@ -44,6 +44,7 @@ payrail-hub/
     identity.py        # locale-aware autofill billing identity
     rails.py           # rail registration & routing contract
     rail_specs.py      # per-rail parameters (country, currency, method type)
+    response_alias.py  # additive schema-compatible response aliases
     upi_link_service.py  # UPI rail + shared extraction engine
     ideal_link_service.py  # iDEAL rail (NL/EUR)
     pix_link_service.py    # Pix rail (BR/BRL)
@@ -100,6 +101,14 @@ python scripts/run_upi_extract_local.py --session-file session.json --precheck -
 ```
 
 Prints compact JSON and exits `0` when `ok && eligible`, or `4` when ineligible, already paid, or token invalid (without starting extraction).
+
+### Response Aliases
+
+`api_python/response_alias.py` (`apply_extract_aliases(result, rail_id='', *, spec=None)`) adds optional schema-compatible keys to extraction results without removing or mutating `long_url` or any existing keys:
+
+- **Generic**: `amount_total` (mirrored from `amount`), `promo_applied` (forwarded when present), `next_action_type` (from Stripe `next_action`).
+- **GoPay / Midtrans** (when `rail_id="gopay"` or `long_url` is on a `midtrans.com` host): `gopay_redirect_url`, `midtrans_snap_url` (Midtrans hosts), and `gopay_qr_data` / `gopay_qr_image_url` when QR fields exist.
+- **UPI** (when `rail_id="upi"`, `upi://` / Stripe UPI URL, or UPI `next_action` is present): `upi_redirect_url`, `upi_hosted_url`, `upi_qr_data`, and `upi_qr_image_url`.
 
 ### Billing Identity (optional override)
 
