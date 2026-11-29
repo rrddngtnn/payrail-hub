@@ -482,6 +482,10 @@ def _proxy_with_fresh_sid(proxy: str) -> str:
     token = uuid.uuid4().hex[:8]
     if '$RAND' in proxy or '{rand}' in proxy or '{sid}' in proxy:
         return proxy.replace('$RAND', token).replace('{rand}', token).replace('{sid}', token)
+    # ProxyRise / Dennak long-session form: res-{cc}-Lsid-{numeric}-TTL-{sec}
+    if re.search(r'(?i)Lsid-\d+-TTL-\d+', proxy):
+        fresh = str(random.randint(100000000, 999999999))
+        return re.sub(r'(?i)(Lsid-)\d+(-TTL-\d+)', rf'\g<1>{fresh}\g<2>', proxy)
     if re.search('sid-[^-:@]*-t-', proxy):
         return re.sub('sid-[^-:@]*-t-', f'sid-{token}-t-', proxy)
     if re.search('sid-[A-Za-z0-9_-]+', proxy):
@@ -671,6 +675,15 @@ def proxy_for_region(proxy: str, region: str) -> str:
         return proxy
     if '$COUNTRY' in proxy or '{country}' in proxy or '{cc}' in proxy:
         return proxy.replace('$COUNTRY', region.upper()).replace('{country}', region.lower()).replace('{cc}', region.lower())
+    # ProxyRise / Dennak long-session form: res-{cc}-Lsid-{numeric}-TTL-{sec}
+    if re.search(r'(?i)\bres-(?:any|[a-z]{2})-Lsid-\d+-TTL-\d+', proxy):
+        cc = region.lower()
+        rewritten_lsid = re.sub(
+            r'(?i)\bres-(?:any|[a-z]{2})(-Lsid-\d+-TTL-\d+)',
+            lambda m: f'res-{cc}{m.group(1)}',
+            proxy,
+        )
+        return _proxy_with_fresh_sid(rewritten_lsid)
     # DataImpulse-style gateway: __cr.<cc> or cr.<cc> country selector
     if re.search(r'(?:__cr\.|(?:^|;)cr\.)[A-Za-z]{2}', proxy):
         return re.sub(r'(__cr\.|(?:^|;)cr\.)[A-Za-z]{2}', rf'\g<1>{region.lower()}', proxy)

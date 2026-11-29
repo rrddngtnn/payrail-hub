@@ -16,7 +16,7 @@ def _clear_proxy_env():
 
 
 def test_proxy_for_region_dataimpulse_and_generic():
-    from api_python.upi_link_service import proxy_for_region
+    from api_python.upi_link_service import proxy_for_region, _proxy_with_fresh_sid
 
     di = "http://user__cr.in;sessttl.30:pass@gw.example.com:10000"
     assert proxy_for_region(di, "NL") == "http://user__cr.nl;sessttl.30:pass@gw.example.com:10000"
@@ -33,6 +33,13 @@ def test_proxy_for_region_dataimpulse_and_generic():
 
     static = "http://u:p@1.2.3.4:8080"
     assert proxy_for_region(static, "NL") == static
+
+    lsid = "http://res-any-Lsid-889963333-TTL-3600:pw@aliyun.dennak.com:443"
+    rewritten = proxy_for_region(lsid, "ID")
+    assert "-Lsid-" in rewritten and "-TTL-3600" in rewritten
+    assert "res-id-Lsid-" in rewritten
+    assert proxy_for_region(lsid, "ID") != rewritten
+    assert _proxy_with_fresh_sid(rewritten).split("-Lsid-")[1].split("-TTL-")[0].isdigit()
 
 
 def test_resolve_rail_proxy_precedence():
