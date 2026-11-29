@@ -265,6 +265,25 @@ _MOMO_PATTERNS = (
     r"https://hooks\.stripe\.com/redirect/[^\s\"<>]+",
 )
 
+_GCASH_PATTERNS = (
+    r"https://[^\s\"'<>]*gcash\.com/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*adyen\.com/[^\s\"'<>]+",
+    r"https://pm-redirects\.stripe\.com/authorize/[^\s\"'<>]+",
+)
+
+_PAYPAL_PATTERNS = (
+    r"https://[^\s\"'<>]*paypal\.com/agreements/approve[^\s\"'<>]*",
+    r"https://[^\s\"'<>]*paypal\.com/checkoutnow[^\s\"'<>]*",
+    r"https://pm-redirects\.stripe\.com/authorize/[^\s\"'<>]+",
+)
+
+_KR_NICEPAY_PATTERNS = (
+    r"https://[^\s\"'<>]*nicepay\.co\.kr/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*kakaopay[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*naver\.com/[^\s\"'<>]+",
+    r"https://pm-redirects\.stripe\.com/authorize/[^\s\"'<>]+",
+)
+
 
 UPI_SPEC = RailSpec(
     rail_id="upi",
@@ -348,9 +367,83 @@ MOMO_SPEC = RailSpec(
     promotion_region=None,
 )
 
+GCASH_SPEC = RailSpec(
+    rail_id="gcash",
+    label="GCash (Philippines)",
+    country="PH",
+    currency="PHP",
+    payment_method_type="gcash",
+    browser_locale="en-PH",
+    timezone="Asia/Manila",
+    billing_env_prefix="GCASH_BILLING_",
+    proxy_env_var="GCASH_LINK_PROXY",
+    url_patterns=_GCASH_PATTERNS,
+    accept_language="en-PH,en;q=0.9",
+    promo_campaign_id=None,
+    promotion_region=None,
+)
+
+PAYPAL_SPEC = RailSpec(
+    rail_id="paypal",
+    label="PayPal (Germany / EU)",
+    country="DE",
+    currency="EUR",
+    payment_method_type="paypal",
+    browser_locale="de-DE",
+    timezone="Europe/Berlin",
+    billing_env_prefix="PAYPAL_BILLING_",
+    proxy_env_var="PAYPAL_LINK_PROXY",
+    url_patterns=_PAYPAL_PATTERNS,
+    accept_language="de-DE,de;q=0.9,en;q=0.8",
+    promo_campaign_id=None,
+    promotion_region=None,
+)
+
+KAKAOPAY_SPEC = RailSpec(
+    rail_id="kakaopay",
+    label="KakaoPay (South Korea)",
+    country="KR",
+    currency="KRW",
+    payment_method_type="kakao_pay",
+    browser_locale="ko-KR",
+    timezone="Asia/Seoul",
+    billing_env_prefix="KAKAOPAY_BILLING_",
+    proxy_env_var="KAKAOPAY_LINK_PROXY",
+    url_patterns=_KR_NICEPAY_PATTERNS,
+    accept_language="ko-KR,ko;q=0.9,en;q=0.8",
+    promo_campaign_id=None,
+    promotion_region=None,
+)
+
+NAVERPAY_SPEC = RailSpec(
+    rail_id="naverpay",
+    label="NaverPay (South Korea)",
+    country="KR",
+    currency="KRW",
+    payment_method_type="naver_pay",
+    browser_locale="ko-KR",
+    timezone="Asia/Seoul",
+    billing_env_prefix="NAVERPAY_BILLING_",
+    proxy_env_var="NAVERPAY_LINK_PROXY",
+    url_patterns=_KR_NICEPAY_PATTERNS,
+    accept_language="ko-KR,ko;q=0.9,en;q=0.8",
+    promo_campaign_id=None,
+    promotion_region=None,
+)
+
 SPECS: dict[str, RailSpec] = {
     s.rail_id: s
-    for s in (UPI_SPEC, IDEAL_SPEC, PIX_SPEC, GOPAY_SPEC, MOMO_SPEC)
+    for s in (
+        UPI_SPEC,
+        IDEAL_SPEC,
+        PIX_SPEC,
+        GOPAY_SPEC,
+        MOMO_SPEC,
+        GCASH_SPEC,
+        PAYPAL_SPEC,
+        KAKAOPAY_SPEC,
+        NAVERPAY_SPEC,
+    )
 }
 
 _GENERIC_PAYMENT_PATTERNS = (

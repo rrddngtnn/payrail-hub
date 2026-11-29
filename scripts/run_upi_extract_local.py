@@ -153,22 +153,20 @@ def main() -> int:
     except Exception as exc:
         print(f'FAILED: {exc}', file=sys.stderr)
         return 2
-    print(
-        json.dumps(
-            {
-                'success': result.get('success'),
-                'rail_id': spec.rail_id,
-                'country': result.get('billing_country') or spec.country,
-                'currency': result.get('currency'),
-                'long_url': result.get('long_url'),
-                'cs_id': result.get('cs_id'),
-                'amount': result.get('amount'),
-                'steps_count': len(result.get('steps') or []),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    out_json = {
+        'success': result.get('success'),
+        'rail_id': spec.rail_id,
+        'country': result.get('billing_country') or spec.country,
+        'currency': result.get('currency'),
+        'long_url': result.get('long_url'),
+        'cs_id': result.get('cs_id'),
+        'amount': result.get('amount'),
+        'steps_count': len(result.get('steps') or []),
+    }
+    for qr_key in ('qr_data', 'mobile_auth_url', 'qr_image_url', 'qr_image_url_svg', 'qr_expires_at'):
+        if result.get(qr_key) not in (None, ''):
+            out_json[qr_key] = result.get(qr_key)
+    print(json.dumps(out_json, ensure_ascii=False, indent=2))
     return 0 if result.get('long_url') else 3
 
 

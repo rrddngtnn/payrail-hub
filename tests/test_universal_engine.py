@@ -289,11 +289,11 @@ def test_fastapi_multi_rail_endpoints():
             st, _, rails_data = _asgi_call(main_mod.app, "GET", "/api/rails", headers={"Cookie": cookie_hdr})
             assert st == 200, rails_data
             rail_ids = [item["rail_id"] for item in rails_data["rails"]]
-            assert sorted(rail_ids) == ["gopay", "ideal", "momo", "pix", "upi"]
+            assert sorted(rail_ids) == ["gcash", "gopay", "ideal", "kakaopay", "momo", "naverpay", "paypal", "pix", "upi"]
 
             st, _, cfg_data = _asgi_call(main_mod.app, "GET", "/api/config", headers={"Cookie": cookie_hdr})
             assert st == 200
-            assert len(cfg_data["rails"]) == 5
+            assert len(cfg_data["rails"]) == 9
 
             # Unsupported rail -> 400
             st, _, _ = _asgi_call(

@@ -545,7 +545,7 @@ def _persist_job_progress(job_id: str, *, steps: list[dict[str, str]], status: s
     _write_debug_artifact(jid, {'job_id': jid, 'status': status, 'error': safe_error, 'steps': safe_steps, 'debug': debug or {}, 'updated_at': time.time()})
 
 def _load_env_file() -> None:
-    prefixes = ('PAYRAIL_', 'UPI_LINK_', 'IDEAL_LINK_', 'PIX_LINK_', 'GOPAY_LINK_', 'MOMO_LINK_')
+    prefixes = ('PAYRAIL_', 'UPI_LINK_', 'IDEAL_LINK_', 'PIX_LINK_', 'GOPAY_LINK_', 'MOMO_LINK_', 'GCASH_LINK_', 'PAYPAL_LINK_', 'KAKAOPAY_LINK_', 'NAVERPAY_LINK_')
     for fname in ('.env', 'env_payrail.txt', 'env_upi_link.txt'):
         path = os.path.join(_project_root(), fname)
         if not os.path.isfile(path):
@@ -2058,6 +2058,7 @@ def _oaics_confirm_stripe_intent(
     *,
     spec: Any,
     intent_type: str = '',
+    intent_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Confirm the deferred intent Stripe created during checkout/confirm."""
     try:
@@ -2082,6 +2083,8 @@ def _oaics_confirm_stripe_intent(
         headers=hdrs, form=form, proxy=proxy,
     )
     data = _json_or_error(st, text, 'oaics-a stripe intent confirm')
+    if isinstance(intent_out, dict) and isinstance(data, dict):
+        intent_out.update(data)
     return extract_intent_redirect(data) or '', intent_id
 
 
@@ -2176,6 +2179,7 @@ def _run_oaics_elements_path(
     if amount_max is not None and confirm_due is not None and confirm_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-a amount policy failed after confirm: amount={confirm_due}')
     raw_redirect = _extract_redirect_url(confirmed, spec) or extract_redirect_candidate(confirmed, spec) or _extract_rail_from_text(confirm_text, spec)
+    intent_payload: dict[str, Any] = {}
     if not raw_redirect:
         csecret = _first_string(confirmed, ['client_secret'])
         if csecret and '_secret_' in csecret:
@@ -2185,12 +2189,27 @@ def _run_oaics_elements_path(
                 _first_string(confirmed, ['confirm_return_url']) or return_url,
                 pk, stripe_js_id, eff_stripe_version, stripe_proxy,
                 spec=spec, intent_type=str(confirmed.get('type') or ''),
+                intent_out=intent_payload,
             )
             step('oaics-a stripe intent confirm', 'ok', f'{intent_id}; redirect={bool(raw_redirect)}')
     if not raw_redirect:
         raise RuntimeError(f'oaics-a checkout/confirm returned no redirect: {confirm_text[:240]}')
     long_url = _resolve_external_redirect(stripe_client, raw_redirect, stripe_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
+    qr_fields: dict[str, Any] = {}
+    try:
+        try:
+            from .qr_payload import enrich_qr_payload
+        except ImportError:
+            from qr_payload import enrich_qr_payload
+        qr_fields = enrich_qr_payload(
+            stripe_client, long_url, stripe_proxy,
+            intent_payload=intent_payload or None,
+            stripe_headers=_stripe_headers(stripe_client),
+            nav_headers=_redirect_nav_headers(stripe_client, spec=spec),
+        )
+    except Exception:
+        qr_fields = {}
     result = {
         'success': True,
         'ok': True,
@@ -2202,6 +2221,7 @@ def _run_oaics_elements_path(
         'amount': confirm_due if confirm_due is not None else amount,
         'rail_id': spec.rail_id,
         'steps': steps,
+        **qr_fields,
     }
     return apply_extract_aliases(result, spec.rail_id, spec=spec)
 
@@ -2803,7 +2823,20 @@ def _run_upi_india_phase(
         stripe_redirect = _poll_stripe_redirect(eff_stripe_client, cs_id, stripe_pk, steps, eff_stripe_proxy, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=(spec.browser_locale or 'en').split('-')[0], stripe_version=eff_stripe_version)
     long_url = _resolve_external_redirect(eff_stripe_client, stripe_redirect, eff_stripe_proxy, spec=spec) or stripe_redirect
     step('provider redirect', 'ok', long_url)
-    result = {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id, 'billing_country': spec.country, 'currency': spec.currency, 'payment_method_id': pm_id, 'amount': amount, 'rail_id': spec.rail_id}
+    qr_fields: dict[str, Any] = {}
+    try:
+        try:
+            from .qr_payload import enrich_qr_payload
+        except ImportError:
+            from qr_payload import enrich_qr_payload
+        qr_fields = enrich_qr_payload(
+            eff_stripe_client, long_url, eff_stripe_proxy,
+            stripe_headers=_stripe_headers(eff_stripe_client),
+            nav_headers=_redirect_nav_headers(eff_stripe_client, spec=spec),
+        )
+    except Exception:
+        qr_fields = {}
+    result = {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id, 'billing_country': spec.country, 'currency': spec.currency, 'payment_method_id': pm_id, 'amount': amount, 'rail_id': spec.rail_id, **qr_fields}
     return apply_extract_aliases(result, spec.rail_id, spec=spec)
 
 def _is_rebuild_retryable(exc: Exception) -> bool:
@@ -3097,4 +3130,9 @@ def get_upi_link_status(job_id: str, *, user_id: str='') -> dict[str, Any]:
         payload['currency'] = output.get('currency') or default_currency
         payload['rail_id'] = eff_rail
         payload['steps'] = output.get('steps') if isinstance(output.get('steps'), list) else []
+        if output.get('amount') is not None:
+            payload['amount'] = output.get('amount')
+        for qr_key in ('qr_data', 'qr_image_url', 'qr_image_url_svg', 'mobile_auth_url', 'qr_expires_at'):
+            if output.get(qr_key) not in (None, ''):
+                payload[qr_key] = output.get(qr_key)
     return payload

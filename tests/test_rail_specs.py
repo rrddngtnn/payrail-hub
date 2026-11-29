@@ -145,10 +145,14 @@ def test_get_spec_known_and_unknown():
 
 def test_registry_has_all_rails():
     bootstrap_default_rails()
-    assert sorted(RAILS) == ["gopay", "ideal", "momo", "pix", "upi"]
+    assert sorted(RAILS) == ["gcash", "gopay", "ideal", "kakaopay", "momo", "naverpay", "paypal", "pix", "upi"]
     assert get_rail("pix").rail_id == "pix"
     assert get_rail("gopay").rail_id == "gopay"
     assert get_rail("momo").rail_id == "momo"
+    assert get_rail("gcash").rail_id == "gcash"
+    assert get_rail("paypal").rail_id == "paypal"
+    assert get_rail("kakaopay").rail_id == "kakaopay"
+    assert get_rail("naverpay").rail_id == "naverpay"
     RAILS.clear()
 
 

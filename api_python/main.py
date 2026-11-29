@@ -87,6 +87,8 @@ class ExtractBody(BaseModel):
     stripe_js_checksum: str | None = Field(default=None, max_length=2048)
     stripe_rv_timestamp: str | None = Field(default=None, max_length=2048)
     stripe_version: str | None = Field(default=None, max_length=256)
+    stripe_proxy: str | None = Field(default=None, max_length=512)
+    direct_stripe: bool | None = None
     stripe_runtime_version: str | None = Field(default=None, max_length=64)
     attestation: str | None = Field(default=None, max_length=4096)
     billing: dict[str, str] | None = None

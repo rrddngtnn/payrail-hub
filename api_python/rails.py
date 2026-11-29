@@ -72,6 +72,24 @@ def get_rail(rail_id: str) -> RailService:
         ) from None
 
 
+def _spec_service_adapter(spec_rail_id: str) -> RailService:
+    from . import upi_link_service as svc
+
+    class _SpecRail:
+        rail_id = spec_rail_id
+
+        def start_extract(self, access_token: str, **kwargs: Any) -> dict[str, Any]:
+            return svc.start_rail_extract(self.rail_id, access_token, **kwargs)
+
+        def get_status(self, job_id: str) -> dict[str, Any]:
+            return svc.get_upi_link_status(job_id)
+
+        def recover_stale(self, max_age_sec: int | None = None) -> int:
+            return svc.recover_stale_upi_records(max_age_sec=max_age_sec)
+
+    return _SpecRail()
+
+
 def bootstrap_default_rails() -> None:
     """Register the built-in rails once (idempotent)."""
     if "upi" not in RAILS:
@@ -89,3 +107,7 @@ def bootstrap_default_rails() -> None:
 
             module = importlib.import_module(f".{module_name}", __package__)
             register_rail(getattr(module, class_name)())
+    from .rail_specs import SPECS
+    for spec_id in SPECS:
+        if spec_id not in RAILS:
+            register_rail(_spec_service_adapter(spec_id))
