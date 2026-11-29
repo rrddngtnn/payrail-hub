@@ -105,6 +105,13 @@ def test_unusual_activity_is_retryable_with_fresh_sid():
     assert "-Lsid-" in rotated and "-TTL-3600" in rotated
 
 
+def test_cs_phase_honors_separate_stripe_client_signature():
+    import inspect
+    sig = inspect.signature(svc._run_upi_india_phase)
+    assert "stripe_client" in sig.parameters
+    assert "stripe_proxy" in sig.parameters
+
+
 def test_setup_intent_uses_setup_intents_endpoint():
     client = _FakeClient({"status": "requires_action"})
     svc._oaics_confirm_stripe_intent(
