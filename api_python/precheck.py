@@ -96,6 +96,13 @@ def _extract_token_and_hint_email(raw: Any) -> tuple[str, str]:
         return ("", "")
     if text.lower().startswith("bearer "):
         return (text[7:].strip(), "")
+    if text.startswith('"') and text.endswith('"'):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, str):
+            return (parsed.strip(), "")
 
     hint_email = ""
     if text.startswith("{") or text.startswith("["):

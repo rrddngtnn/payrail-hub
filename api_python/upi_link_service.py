@@ -767,6 +767,13 @@ def normalize_access_token(raw: str) -> str:
         text = text[7:].strip()
     if not text:
         return ''
+    if text.startswith('"') and text.endswith('"'):
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return ''
+        if isinstance(parsed, str):
+            return normalize_access_token(parsed)
     if text.startswith('{') or text.startswith('['):
         try:
             data = json.loads(text)

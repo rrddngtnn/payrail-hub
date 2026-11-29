@@ -440,3 +440,13 @@ def test_fastapi_account_routes_and_extract_body():
     assert opts["workspace_name"] == "Ops WS"
     assert opts["seat_quantity"] == 3
     assert opts["price_interval"] == "month"
+
+
+def test_quoted_jwt_and_precheck_token_normalization():
+    from api_python.precheck import _extract_token_and_hint_email
+    from api_python.upi_link_service import normalize_access_token
+
+    token = "a.b.c"
+    quoted = json.dumps(token)
+    assert normalize_access_token(quoted) == token
+    assert _extract_token_and_hint_email(quoted) == (token, "")

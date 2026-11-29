@@ -44,6 +44,7 @@ def main() -> int:
     parser.add_argument('--return-url-host', default='', help='Override Stripe return_url host (e.g. pay.openai.com or off)')
     parser.add_argument('--pool-keep', type=int, default=None, help='Concurrent approve POOL slots (0=off, 2-50)')
     parser.add_argument('--pool-max', type=int, default=None, help='Max approve POOL shots (0-2000)')
+    parser.add_argument('--retry-count', type=int, default=None, help='Rebuild attempts (1 = no SID rotation)')
     parser.add_argument('--js-checksum', default='', help='Stripe.js js_checksum anti-bot override')
     parser.add_argument('--rv-timestamp', default='', help='Stripe.js rv_timestamp anti-bot override')
     parser.add_argument('--stripe-version', default='', help='Stripe API version + beta flags override')
@@ -96,6 +97,8 @@ def main() -> int:
         options['pool_keep'] = args.pool_keep
     if args.pool_max is not None:
         options['pool_max'] = args.pool_max
+    if args.retry_count is not None:
+        options['retry_count'] = args.retry_count
     if args.billing_json:
         raw_b = args.billing_json.strip()
         if os.path.isfile(raw_b):
