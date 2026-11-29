@@ -10,7 +10,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "api_python"))
 
 from account_factory import MailConfig, RegistrationConfig, register_account  # noqa: E402
-from upi_link_service import resolve_rail_proxy  # noqa: E402
+from proxy_routing import resolve_rail_proxy  # noqa: E402
 
 
 def main() -> int:
