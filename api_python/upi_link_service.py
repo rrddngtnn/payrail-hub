@@ -82,7 +82,34 @@ _OPTIONAL_CHECKOUT_BODY_KEYS = (
     'supports_saved_payment_link',
     'checkout_appearance',
     'team_plan_data',
+    'promo_code',
 )
+
+
+def _apply_promo_and_team_options(checkout_body: dict[str, Any], options: dict[str, Any] | None) -> dict[str, Any]:
+    opts = options or {}
+    promo_code = str(opts.get('promo_code') or '').strip()
+    if promo_code:
+        checkout_body.pop('promo_campaign', None)
+        checkout_body['promo_code'] = promo_code
+
+    workspace = str(opts.get('workspace_name') or '').strip()
+    seats_raw = opts.get('seat_quantity')
+    interval = str(opts.get('price_interval') or '').strip()
+    team_data = opts.get('team_plan_data') if isinstance(opts.get('team_plan_data'), dict) else {}
+    team_data = dict(team_data)
+    if workspace:
+        team_data['workspace_name'] = workspace
+    if seats_raw is not None and str(seats_raw).strip():
+        try:
+            team_data['seat_quantity'] = int(seats_raw)
+        except (TypeError, ValueError):
+            pass
+    if interval:
+        team_data['price_interval'] = interval
+    if team_data:
+        checkout_body['team_plan_data'] = team_data
+    return checkout_body
 
 
 def _apply_optional_checkout_fields(checkout_body: dict[str, Any], options: dict[str, Any] | None) -> dict[str, Any]:
@@ -2455,6 +2482,7 @@ def _run_upi_attempt(
         ui_mode=str(opts.get('checkout_ui_mode') or '').strip(),
     )
     _apply_optional_checkout_fields(checkout_body, opts)
+    _apply_promo_and_team_options(checkout_body, opts)
     ch = dict(headers)
     ch['x-openai-target-path'] = '/backend-api/payments/checkout'
     ch['x-openai-target-route'] = '/backend-api/payments/checkout'

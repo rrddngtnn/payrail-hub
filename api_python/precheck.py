@@ -465,6 +465,107 @@ def _check_promo_eligibility_fallback(
     return None
 
 
+def check_promos_sync(
+    access_token: str,
+    coupons: list[str] | tuple[str, ...] | None,
+    proxy: str = "",
+) -> dict[str, Any]:
+    """Check several campaign coupons against one account in a single pass."""
+    token, hint_email = _extract_token_and_hint_email(access_token)
+    result: dict[str, Any] = {"success": True, "token_ok": False, "email": hint_email, "promos": []}
+    if not token or not _is_valid_jwt_format(token):
+        result["success"] = False
+        result["reason"] = "invalid-token-format"
+        return result
+    jwt_email, jwt_account_id, exp = _jwt_claims(token)
+    if exp is not None and exp <= time.time():
+        result["success"] = False
+        result["reason"] = "jwt-expired"
+        result["email"] = jwt_email or hint_email
+        return result
+    result["token_ok"] = True
+    result["email"] = jwt_email or hint_email
+    result["account_id"] = jwt_account_id
+
+    slug_list: list[str] = []
+    for raw in coupons or ():
+        slug = str(raw or "").strip()
+        if slug and slug not in slug_list and not _is_disabled_coupon(slug):
+            slug_list.append(slug)
+    if not slug_list:
+        slug_list = ["plus-1-month-free", "team-1-month-free", "plus-1-month-50-pct-off"]
+
+    headers = _build_headers(token, account_id=jwt_account_id)
+    timeout = _precheck_timeout()
+    proxy_url = str(proxy or "").strip()
+    try:
+        status, text = _http_get(ACCOUNTS_CHECK_URL, headers=headers, proxy=proxy_url, timeout=timeout)
+    except Exception:
+        result["success"] = False
+        result["reason"] = "fetch-error"
+        return result
+    if status != 200:
+        result["success"] = False
+        result["reason"] = "token-401" if status == 401 else "fetch-error"
+        return result
+    try:
+        acct_data = json.loads(text or "{}")
+    except json.JSONDecodeError:
+        result["success"] = False
+        result["reason"] = "fetch-error"
+        return result
+    plan, parsed_email, parsed_id = _parse_accounts_payload(acct_data)
+    result["plan_type"] = plan or "free"
+    result["email"] = result.get("email") or parsed_email
+    result["account_id"] = result.get("account_id") or parsed_id
+    if result["account_id"]:
+        headers["ChatGPT-Account-Id"] = result["account_id"]
+    if _is_paid_plan(result["plan_type"]):
+        result["already_paid"] = True
+        for slug in slug_list:
+            result["promos"].append({
+                "coupon": slug,
+                "state": "skipped",
+                "eligible": False,
+                "reason": "already-paid",
+            })
+        return result
+
+    for slug in slug_list:
+        url = f"{COUPON_CHECK_URL}?coupon={quote(slug, safe='')}&is_coupon_from_query_param=true"
+        item: dict[str, Any] = {"coupon": slug, "state": "offline", "eligible": False, "reason": "fetch-error"}
+        try:
+            c_status, c_text = _http_get(url, headers=headers, proxy=proxy_url, timeout=timeout)
+        except Exception:
+            item["reason"] = "fetch-error"
+            result["promos"].append(item)
+            continue
+        if c_status != 200:
+            item["reason"] = "token-401" if c_status == 401 else "coupon-check-failed"
+            result["promos"].append(item)
+            continue
+        try:
+            data = json.loads(c_text or "{}")
+        except json.JSONDecodeError:
+            item["reason"] = "coupon-check-failed"
+            result["promos"].append(item)
+            continue
+        if not isinstance(data, dict):
+            item["reason"] = "coupon-check-failed"
+            result["promos"].append(item)
+            continue
+        state = str(data.get("state") or "").strip().lower() or "unknown"
+        redemption = data.get("redemption") if isinstance(data.get("redemption"), dict) else {}
+        if state == "eligible":
+            item.update(state="eligible", eligible=True, reason="ok")
+        elif state == "already_redeemed" or any(redemption.get(k) for k in ("redeemed_by_user", "redeemed_by_workspace", "redeemed")):
+            item.update(state="already_redeemed", eligible=False, reason="already-redeemed")
+        else:
+            item.update(state=state or "not_eligible", eligible=False, reason="not-eligible")
+        result["promos"].append(item)
+    return result
+
+
 def precheck_account_sync(
     access_token: str,
     proxy: str = "",

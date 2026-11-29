@@ -19,9 +19,11 @@ from . import config as app_config
 from .db import cleanup_database, get_primary_db, init_database
 from .precheck import (
     DEFAULT_COUPON as PRECHECK_DEFAULT_COUPON,
+    check_promos_sync,
     precheck_account_sync,
     resolve_default_coupon,
 )
+from .account_factory import MailConfig, RegistrationConfig, register_account
 from .rail_specs import SPECS, build_custom_spec, get_spec
 from .rails import RAILS, bootstrap_default_rails, get_rail
 from .portal_tools_service import sanitize_upi_extract_message
@@ -89,6 +91,10 @@ class ExtractBody(BaseModel):
     stripe_version: str | None = Field(default=None, max_length=256)
     stripe_proxy: str | None = Field(default=None, max_length=512)
     direct_stripe: bool | None = None
+    promo_code: str | None = Field(default=None, max_length=256)
+    workspace_name: str | None = Field(default=None, max_length=256)
+    seat_quantity: int | None = Field(default=None, ge=1, le=1000)
+    price_interval: str | None = Field(default=None, max_length=32)
     stripe_runtime_version: str | None = Field(default=None, max_length=64)
     attestation: str | None = Field(default=None, max_length=4096)
     billing: dict[str, str] | None = None
@@ -109,6 +115,32 @@ class PrecheckBody(BaseModel):
     coupon: str | None = Field(default=None, max_length=128)
     promoId: str | None = Field(default=None, max_length=128)
     proxy: str | None = Field(default=None, max_length=512)
+
+
+class MultiPromoBody(BaseModel):
+    access_token: str = Field(min_length=20, max_length=200_000)
+    proxy: str | None = Field(default=None, max_length=512)
+    coupons: list[str] = Field(default_factory=list, max_length=16)
+
+
+class AccountCreateBody(BaseModel):
+    email: str = Field(min_length=5, max_length=320)
+    password: str = Field(default="", max_length=256)
+    proxy: str = Field(default="", max_length=512)
+    region: str = Field(default="ID", max_length=8)
+    otp_mode: str = Field(default="manual", max_length=16)
+    otp: str = Field(default="", max_length=32)
+    otp_api_url: str = Field(default="", max_length=512)
+    otp_api_method: str = Field(default="POST", max_length=8)
+    otp_api_key: str = Field(default="", max_length=256)
+    imap_host: str = Field(default="", max_length=256)
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    imap_user: str = Field(default="", max_length=320)
+    imap_password: str = Field(default="", max_length=256)
+    imap_mailbox: str = Field(default="INBOX", max_length=128)
+    otp_timeout: float = Field(default=90.0, ge=5, le=600)
+    name: str = Field(default="", max_length=128)
+    birthdate: str = Field(default="1994-05-20", max_length=32)
 
 
 async def _cleanup_loop() -> None:
@@ -329,6 +361,58 @@ async def precheck(request: Request, body: PrecheckBody):
         rail=rail_id,
         spec=spec,
     )
+    return {"success": True, **result}
+
+
+@app.post("/api/account/promos")
+async def account_promos(request: Request, body: MultiPromoBody):
+    require_user(request)
+    require_csrf(request)
+    proxy = str(body.proxy or "").strip()
+    if not proxy:
+        proxy = resolve_rail_proxy("gopay")
+    result = await asyncio.to_thread(
+        check_promos_sync,
+        body.access_token.strip(),
+        body.coupons,
+        proxy,
+    )
+    return result
+
+
+@app.post("/api/account/create")
+async def account_create(request: Request, body: AccountCreateBody):
+    require_user(request)
+    require_csrf(request)
+    proxy = str(body.proxy or "").strip() or resolve_rail_proxy("gopay")
+    if not proxy:
+        raise HTTPException(status_code=503, detail="Proxy is required for account registration")
+    mail = MailConfig(
+        mode=body.otp_mode.strip().lower(),
+        otp=body.otp.strip(),
+        api_url=body.otp_api_url.strip(),
+        api_method=body.otp_api_method.strip().upper() or "POST",
+        api_key=body.otp_api_key.strip(),
+        imap_host=body.imap_host.strip(),
+        imap_port=body.imap_port,
+        imap_user=body.imap_user.strip(),
+        imap_password=body.imap_password,
+        imap_mailbox=body.imap_mailbox.strip() or "INBOX",
+        timeout=float(body.otp_timeout),
+    )
+    cfg = RegistrationConfig(
+        email=body.email.strip(),
+        password=body.password.strip(),
+        proxy=proxy,
+        region=body.region.strip().upper() or "ID",
+        mail=mail,
+        name=body.name.strip(),
+        birthdate=body.birthdate.strip() or "1994-05-20",
+    )
+    try:
+        result = await asyncio.to_thread(register_account, cfg)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"success": True, **result}
 
 

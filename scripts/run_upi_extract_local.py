@@ -34,6 +34,10 @@ def main() -> int:
     parser.add_argument('--custom-method-id', default='', help='Override OAICS custom_payment_method_type_id')
     parser.add_argument('--plan', default='', help='Override plan slug (e.g. chatgptplusplan, chatgptgoplan, chatgptproplan)')
     parser.add_argument('--promo', default='', help='Override promo campaign ID (e.g. plus-1-month-free, go-1-month-free, or off)')
+    parser.add_argument('--promo-code', default='', help='Partner promoCode (chatgptteamplan); overrides --promo')
+    parser.add_argument('--workspace-name', default='', help='Team workspace name')
+    parser.add_argument('--seat-quantity', type=int, default=None, help='Team seat quantity')
+    parser.add_argument('--price-interval', default='', help='Team price interval (month/year)')
     parser.add_argument('--promo-region', default='', help='Override promo handoff region (e.g. VN, ID, or off)')
     parser.add_argument('--amount-max', default='', help='Override max allowed minor-unit amount (or off/none)')
     parser.add_argument('--ui-mode', default='', choices=('', 'custom', 'hosted'), help='Override checkout_ui_mode')
@@ -78,6 +82,16 @@ def main() -> int:
             options[key] = val
     if args.direct_stripe:
         options['direct_stripe'] = True
+    for key, val in (
+        ('promo_code', args.promo_code),
+        ('workspace_name', args.workspace_name),
+        ('price_interval', args.price_interval),
+    ):
+        cleaned = str(val or '').strip()
+        if cleaned:
+            options[key] = cleaned
+    if args.seat_quantity is not None:
+        options['seat_quantity'] = int(args.seat_quantity)
     if args.pool_keep is not None:
         options['pool_keep'] = args.pool_keep
     if args.pool_max is not None:

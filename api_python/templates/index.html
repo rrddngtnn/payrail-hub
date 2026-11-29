@@ -218,7 +218,7 @@
       font-variant-numeric: tabular-nums;
     }
 
-    select, input[type="text"], input[type="number"], input[type="search"], textarea {
+    select, input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="search"], textarea {
       width: 100%;
       border: 1px solid var(--border-strong);
       border-radius: 4px;
@@ -228,7 +228,7 @@
       transition: border-color 150ms ease, box-shadow 150ms ease;
     }
 
-    select, input[type="text"], input[type="number"], input[type="search"] {
+    select, input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], input[type="search"] {
       height: 36px;
       padding: 0 10px;
     }
@@ -295,13 +295,43 @@
       margin-top: 14px;
     }
 
-    .override-grid label {
+    .override-grid label,
+    .form-grid label {
       display: block;
       font-size: 0.75rem;
       font-weight: 500;
       color: var(--ink-muted);
       margin-bottom: 4px;
     }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .otp-group {
+      padding: 12px 0;
+      margin-bottom: 16px;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .otp-group[hidden] { display: none; }
+
+    .otp-group .form-grid {
+      margin-bottom: 0;
+    }
+
+    .token-actions {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .token-actions[hidden] { display: none; }
 
     .check-row {
       grid-column: 1 / -1;
@@ -808,6 +838,7 @@
       </div>
       <nav class="nav" aria-label="Primary navigation">
         <button class="tab active" type="button" data-tab="extract">Extract</button>
+        <button class="tab" type="button" data-tab="accounts">Accounts</button>
         <button class="tab" type="button" data-tab="records">Records</button>
         <button class="tab" type="button" data-tab="settings">Settings</button>
       </nav>
@@ -897,6 +928,26 @@
                   <input id="optPromo" type="text" placeholder="plus-1-month-free or off">
                 </div>
                 <div>
+                  <label for="optPromoCode">Promo code (partner)</label>
+                  <input id="optPromoCode" type="text" autocomplete="off" placeholder="overrides promo campaign">
+                </div>
+                <div>
+                  <label for="optWorkspaceName">Workspace name</label>
+                  <input id="optWorkspaceName" type="text" autocomplete="off" placeholder="Team workspace name">
+                </div>
+                <div>
+                  <label for="optSeatQuantity">Seat quantity</label>
+                  <input id="optSeatQuantity" type="number" min="1" max="1000" placeholder="e.g. 5">
+                </div>
+                <div>
+                  <label for="optPriceInterval">Price interval</label>
+                  <select id="optPriceInterval">
+                    <option value="">Default</option>
+                    <option value="month">month</option>
+                    <option value="year">year</option>
+                  </select>
+                </div>
+                <div>
                   <label for="optPromoRegion">Promo region</label>
                   <input id="optPromoRegion" type="text" placeholder="VN / ID / off">
                 </div>
@@ -974,6 +1025,155 @@
           </div>
 
           <p class="side-note">Jobs run sequentially (concurrency 1) to protect account sessions. Additional submissions queue automatically.</p>
+        </aside>
+      </div>
+    </section>
+
+    <section id="accounts" class="panel">
+      <div class="frame split">
+        <div class="pane-main">
+          <h2>Register account &amp; check promos</h2>
+          <p class="lead">Provision an account over HTTP with manual, API hook, or IMAP OTP delivery, then verify campaign eligibility on the issued accessToken.</p>
+          <form id="accountForm">
+            <div class="form-grid">
+              <div>
+                <label for="accEmail">Email</label>
+                <input id="accEmail" name="email" type="email" autocomplete="off" placeholder="user@example.com" required>
+              </div>
+              <div>
+                <label for="accPassword">Password (optional)</label>
+                <input id="accPassword" name="password" type="password" autocomplete="new-password" placeholder="Blank = auto-generated">
+              </div>
+              <div>
+                <label for="accProxy">Proxy (optional)</label>
+                <input id="accProxy" name="proxy" type="text" autocomplete="off" placeholder="Defaults to server proxy">
+              </div>
+              <div>
+                <label for="accOtpMode">OTP mode</label>
+                <select id="accOtpMode" name="otp_mode">
+                  <option value="manual">Manual code</option>
+                  <option value="api">API hook</option>
+                  <option value="imap">IMAP mailbox</option>
+                </select>
+              </div>
+              <div>
+                <label for="accOtpTimeout">OTP timeout (sec)</label>
+                <input id="accOtpTimeout" name="otp_timeout" type="number" min="5" max="600" value="90">
+              </div>
+              <div>
+                <label for="accName">Name (optional)</label>
+                <input id="accName" name="name" type="text" autocomplete="off" placeholder="Auto-generated if blank">
+              </div>
+              <div>
+                <label for="accBirthdate">Birthdate</label>
+                <input id="accBirthdate" name="birthdate" type="text" autocomplete="off" value="1994-05-20" placeholder="YYYY-MM-DD">
+              </div>
+            </div>
+
+            <div id="accOtpManualGroup" class="otp-group">
+              <div class="form-grid">
+                <div>
+                  <label for="accOtp">OTP code (manual)</label>
+                  <input id="accOtp" name="otp" type="text" autocomplete="off" placeholder="6-digit verification code">
+                </div>
+              </div>
+            </div>
+
+            <div id="accOtpApiGroup" class="otp-group" hidden>
+              <div class="form-grid">
+                <div>
+                  <label for="accOtpApiUrl">OTP API URL</label>
+                  <input id="accOtpApiUrl" name="otp_api_url" type="url" autocomplete="off" placeholder="https://mailhook.example.com/otp">
+                </div>
+                <div>
+                  <label for="accOtpApiMethod">OTP API method</label>
+                  <select id="accOtpApiMethod" name="otp_api_method">
+                    <option value="POST">POST</option>
+                    <option value="GET">GET</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="accOtpApiKey">OTP API key</label>
+                  <input id="accOtpApiKey" name="otp_api_key" type="password" autocomplete="off" placeholder="Optional Bearer key">
+                </div>
+              </div>
+            </div>
+
+            <div id="accOtpImapGroup" class="otp-group" hidden>
+              <div class="form-grid">
+                <div>
+                  <label for="accImapHost">IMAP host</label>
+                  <input id="accImapHost" name="imap_host" type="text" autocomplete="off" placeholder="imap.example.com">
+                </div>
+                <div>
+                  <label for="accImapPort">IMAP port</label>
+                  <input id="accImapPort" name="imap_port" type="number" min="1" max="65535" value="993">
+                </div>
+                <div>
+                  <label for="accImapUser">IMAP user</label>
+                  <input id="accImapUser" name="imap_user" type="text" autocomplete="off" placeholder="mailbox@example.com">
+                </div>
+                <div>
+                  <label for="accImapPassword">IMAP password</label>
+                  <input id="accImapPassword" name="imap_password" type="password" autocomplete="off" placeholder="Mailbox or app password">
+                </div>
+                <div>
+                  <label for="accImapMailbox">IMAP mailbox</label>
+                  <input id="accImapMailbox" name="imap_mailbox" type="text" autocomplete="off" value="INBOX">
+                </div>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="field-head">
+                <label for="accPromoToken">Access token for standalone promo check (optional)</label>
+                <span id="accTokenHint" class="meta-inline">Uses newly created token when blank</span>
+              </div>
+              <input id="accPromoToken" type="password" autocomplete="off" placeholder="Paste accessToken to check promos without registering">
+            </div>
+
+            <div class="actions">
+              <button id="accCreateBtn" class="btn btn-primary" type="submit">Create account</button>
+              <button id="accPromosBtn" class="btn btn-secondary" type="button">Check promos</button>
+              <button id="accClearBtn" class="btn btn-ghost" type="button">Clear</button>
+            </div>
+          </form>
+
+          <ul id="accSteps" class="step-log" aria-live="polite"></ul>
+        </div>
+
+        <aside class="pane-side">
+          <div>
+            <h3 class="subhead">Account session</h3>
+            <div class="status-list">
+              <div class="status-row">
+                <span>Status</span>
+                <strong id="accStatusPill" class="pill warn">Idle</strong>
+              </div>
+              <div class="status-row">
+                <span>Account</span>
+                <strong id="accEmailOut" class="meta-inline">—</strong>
+              </div>
+              <div class="status-row">
+                <span>Access token</span>
+                <strong id="accTokenMeta" class="meta-inline">Not issued</strong>
+              </div>
+              <div class="status-row">
+                <span>Plan</span>
+                <strong id="accPlanOut" class="meta-inline">—</strong>
+              </div>
+            </div>
+            <div id="accTokenActions" class="token-actions" hidden>
+              <button id="accCopyTokenBtn" class="btn btn-secondary btn-sm" type="button">Copy token</button>
+              <button id="accSendExtractBtn" class="btn btn-primary btn-sm" type="button">Use in Extract</button>
+            </div>
+          </div>
+
+          <div id="accPromoResult" class="result-pane empty" aria-live="polite">
+            Run Create account or Check promos to inspect campaign eligibility across Plus and Team offers.
+          </div>
+
+          <p class="side-note">Issued tokens are kept in browser memory only and masked in status summaries. Reloading clears them.</p>
         </aside>
       </div>
     </section>
@@ -1345,6 +1545,9 @@
         ['custom_method_id', '#optCustomMethod'],
         ['plan_name', '#optPlan'],
         ['promo_campaign_id', '#optPromo'],
+        ['promo_code', '#optPromoCode'],
+        ['workspace_name', '#optWorkspaceName'],
+        ['price_interval', '#optPriceInterval'],
         ['promotion_region', '#optPromoRegion'],
         ['amount_max', '#optAmountMax'],
         ['stripe_js_checksum', '#optJsChecksum'],
@@ -1357,6 +1560,8 @@
         if (v) out[k] = v;
       });
       if ($('#optDirectStripe')?.checked) out.direct_stripe = true;
+      const sq = $('#optSeatQuantity')?.value.trim();
+      if (sq) out.seat_quantity = Number(sq);
       const pk = $('#optPoolKeep')?.value.trim();
       if (pk) out.pool_keep = Number(pk);
       const pm = $('#optPoolMax')?.value.trim();
@@ -1568,6 +1773,234 @@
         toast(err.message);
       }
     };
+
+    let lastAccountToken = '';
+
+    function syncOtpModeFields() {
+      const mode = ($('#accOtpMode')?.value || 'manual').toLowerCase();
+      $('#accOtpManualGroup').hidden = mode !== 'manual';
+      $('#accOtpApiGroup').hidden = mode !== 'api';
+      $('#accOtpImapGroup').hidden = mode !== 'imap';
+    }
+
+    function appendAccStep(status, name, detail) {
+      const list = $('#accSteps');
+      const li = document.createElement('li');
+      li.textContent = `[${status || 'info'}] ${name || ''}${detail ? `: ${detail}` : ''}`;
+      list.append(li);
+      list.scrollTop = list.scrollHeight;
+    }
+
+    function setAccStatus(kind, text) {
+      const el = $('#accStatusPill');
+      if (!el) return;
+      el.className = `pill ${kind}`;
+      el.textContent = text;
+    }
+
+    function maskTokenLength(token) {
+      if (!token) return 'Not issued';
+      return `Masked (${token.length.toLocaleString('en-US')} chars)`;
+    }
+
+    function updateAccountTokenState(token) {
+      lastAccountToken = token || '';
+      $('#accTokenMeta').textContent = maskTokenLength(lastAccountToken);
+      $('#accTokenActions').hidden = !lastAccountToken;
+    }
+
+    function promoStateClass(item) {
+      if (item && item.eligible) return 'ok';
+      if (item && item.state === 'skipped') return 'warn';
+      return 'bad';
+    }
+
+    function renderAccountPromos(data) {
+      const box = $('#accPromoResult');
+      box.classList.remove('empty');
+      box.replaceChildren();
+
+      if (data.email) $('#accEmailOut').textContent = data.email;
+      if (data.plan_type) $('#accPlanOut').textContent = data.plan_type;
+
+      const head = document.createElement('div');
+      head.className = 'result-header';
+      const title = document.createElement('h3');
+      title.style.margin = '0';
+      title.textContent = 'Promo eligibility';
+      head.append(title);
+      if (data.plan_type) {
+        const planTag = document.createElement('span');
+        planTag.className = 'amount-tag';
+        planTag.textContent = data.plan_type;
+        head.append(planTag);
+      }
+      box.append(head);
+
+      const promos = Array.isArray(data.promos) ? data.promos : [];
+      if (!promos.length) {
+        const msg = document.createElement('p');
+        msg.className = 'meta-inline';
+        msg.textContent = data.reason ? `Promo check stopped: ${data.reason}` : 'No promo rows returned.';
+        box.append(msg);
+        return;
+      }
+
+      const table = document.createElement('table');
+      table.className = 'proxy-table';
+      const thead = document.createElement('thead');
+      thead.innerHTML = '<tr><th>Coupon</th><th>State</th><th>Reason</th></tr>';
+      const tbody = document.createElement('tbody');
+      promos.forEach((row) => {
+        const tr = document.createElement('tr');
+        const tdCoupon = document.createElement('td');
+        const code = document.createElement('code');
+        code.textContent = row.coupon || '—';
+        tdCoupon.append(code);
+
+        const tdState = document.createElement('td');
+        const pill = document.createElement('span');
+        pill.className = `pill ${promoStateClass(row)}`;
+        pill.textContent = row.state || 'unknown';
+        tdState.append(pill);
+
+        const tdReason = document.createElement('td');
+        tdReason.textContent = row.reason || '—';
+
+        tr.append(tdCoupon, tdState, tdReason);
+        tbody.append(tr);
+      });
+      table.append(thead, tbody);
+      box.append(table);
+    }
+
+    $('#accOtpMode')?.addEventListener('change', syncOtpModeFields);
+    syncOtpModeFields();
+
+    $('#accountForm')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const email = $('#accEmail').value.trim();
+      if (!email) return toast('Enter an email address');
+      const mode = $('#accOtpMode').value.trim().toLowerCase() || 'manual';
+      const otp = $('#accOtp').value.trim();
+      if (mode === 'manual' && !otp) {
+        return toast('Enter the 6-digit OTP code for manual mode');
+      }
+      const payload = {
+        email,
+        password: $('#accPassword').value,
+        proxy: $('#accProxy').value.trim(),
+        otp_mode: mode,
+        otp,
+        otp_api_url: $('#accOtpApiUrl').value.trim(),
+        otp_api_method: $('#accOtpApiMethod').value.trim() || 'POST',
+        otp_api_key: $('#accOtpApiKey').value.trim(),
+        imap_host: $('#accImapHost').value.trim(),
+        imap_port: Number($('#accImapPort').value || 993),
+        imap_user: $('#accImapUser').value.trim(),
+        imap_password: $('#accImapPassword').value,
+        imap_mailbox: $('#accImapMailbox').value.trim() || 'INBOX',
+        otp_timeout: Number($('#accOtpTimeout').value || 90),
+        name: $('#accName').value.trim(),
+        birthdate: $('#accBirthdate').value.trim() || '1994-05-20',
+      };
+
+      const createBtn = $('#accCreateBtn');
+      const promosBtn = $('#accPromosBtn');
+      createBtn.disabled = true;
+      promosBtn.disabled = true;
+      $('#accSteps').replaceChildren();
+      setAccStatus('warn', 'Registering…');
+      $('#accEmailOut').textContent = email;
+      appendAccStep('info', 'register', `email=${email}; otp_mode=${mode}`);
+      try {
+        const data = await api('/api/account/create', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (Array.isArray(data.steps)) {
+          data.steps.forEach((s) => appendAccStep(s.status || 'info', s.name || '', s.detail || ''));
+        }
+        const tok = data.access_token || '';
+        updateAccountTokenState(tok);
+        setAccStatus('ok', 'Created');
+        $('#accEmailOut').textContent = data.email || email;
+        appendAccStep('ok', 'account created', `token_len=${tok.length}`);
+        toast('Account created');
+      } catch (err) {
+        setAccStatus('bad', 'Failed');
+        appendAccStep('error', 'register', err.message);
+        toast(err.message);
+      } finally {
+        createBtn.disabled = false;
+        promosBtn.disabled = false;
+      }
+    });
+
+    $('#accPromosBtn')?.addEventListener('click', async () => {
+      const explicitToken = $('#accPromoToken')?.value.trim() || '';
+      const token = explicitToken || lastAccountToken || $('#session')?.value.trim() || '';
+      if (!token) return toast('Create an account or paste an accessToken first');
+      const promosBtn = $('#accPromosBtn');
+      promosBtn.disabled = true;
+      setAccStatus('warn', 'Checking promos…');
+      appendAccStep('info', 'promos', `token_len=${token.length}`);
+      try {
+        const body = { access_token: token };
+        const proxy = $('#accProxy').value.trim();
+        if (proxy) body.proxy = proxy;
+        const data = await api('/api/account/promos', {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        $('#accTokenMeta').textContent = maskTokenLength(token);
+        if (explicitToken && !lastAccountToken) {
+          updateAccountTokenState(explicitToken);
+        }
+        renderAccountPromos(data);
+        if (data.success) {
+          const eligibleCount = (data.promos || []).filter((p) => p.eligible).length;
+          setAccStatus('ok', `${eligibleCount} eligible`);
+          appendAccStep('ok', 'promos', `plan=${data.plan_type || 'free'}; eligible=${eligibleCount}/${(data.promos || []).length}`);
+        } else {
+          setAccStatus('bad', data.reason || 'Check failed');
+          appendAccStep('error', 'promos', data.reason || 'promo check failed');
+        }
+      } catch (err) {
+        setAccStatus('bad', 'Failed');
+        appendAccStep('error', 'promos', err.message);
+        toast(err.message);
+      } finally {
+        promosBtn.disabled = false;
+      }
+    });
+
+    $('#accCopyTokenBtn')?.addEventListener('click', async () => {
+      if (!lastAccountToken) return;
+      await navigator.clipboard.writeText(lastAccountToken);
+      toast('Access token copied');
+    });
+
+    $('#accSendExtractBtn')?.addEventListener('click', () => {
+      if (!lastAccountToken) return;
+      $('#session').value = lastAccountToken;
+      $('#charCount').textContent = `${lastAccountToken.length.toLocaleString('en-US')} chars`;
+      document.querySelector('.tab[data-tab="extract"]')?.click();
+      toast('Token loaded into Extract');
+    });
+
+    $('#accClearBtn')?.addEventListener('click', () => {
+      $('#accountForm')?.reset();
+      syncOtpModeFields();
+      updateAccountTokenState('');
+      $('#accSteps').replaceChildren();
+      setAccStatus('warn', 'Idle');
+      $('#accEmailOut').textContent = '—';
+      $('#accPlanOut').textContent = '—';
+      const box = $('#accPromoResult');
+      box.className = 'result-pane empty';
+      box.textContent = 'Run Create account or Check promos to inspect campaign eligibility across Plus and Team offers.';
+    });
 
     $('#logout').onclick = async () => {
       try { await api('/api/auth/logout', { method: 'POST' }); }
