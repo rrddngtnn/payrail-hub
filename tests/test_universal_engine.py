@@ -404,6 +404,67 @@ def test_token_and_session_cookie_parsing():
     assert _extract_session_token_from_raw(cookie_hdr) == "hdr_tok_999"
 
 
+def test_gopay_midtrans_redirect_chain_and_action_extraction():
+    from api_python.rail_specs import GOPAY_SPEC
+    from api_python.upi_link_service import (
+        _extract_redirect_url,
+        _find_upi_action_url,
+        _resolve_external_redirect,
+    )
+
+    pm_url = "https://pm-redirects.stripe.com/authorize/acct_123/sa_nonce_xyz"
+    midtrans_url = "https://app.midtrans.com/snap/v4/redirection/43046030-b1b4-4c94-98e6-213ce776b082"
+
+    # 1. setup_intent.next_action.redirect_to_url must be extracted for GOPAY_SPEC
+    poll_payload = {
+        "setup_intent": {
+            "status": "requires_action",
+            "next_action": {
+                "type": "redirect_to_url",
+                "redirect_to_url": {"url": pm_url},
+            },
+        }
+    }
+    assert _find_upi_action_url(poll_payload, GOPAY_SPEC) == pm_url
+    assert _extract_redirect_url(poll_payload, GOPAY_SPEC) == pm_url
+
+    # 2. _resolve_external_redirect must NOT stop on pm-redirects / hooks.stripe.com;
+    #    it must chase 302 hops all the way to Midtrans Snap v4!
+    class _FakeClient:
+        ua = "Mozilla/5.0"
+        accept_language = "en-ID,id;q=0.9"
+        sec_ch_ua = '"Chromium";v="136"'
+        sec_ch_ua_platform = '"Windows"'
+
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls = []
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            return self.responses.pop(0)
+
+    c1 = _FakeClient([
+        (302, "", {"location": pm_url}),
+        (302, "", {"location": midtrans_url}),
+    ])
+    resolved = _resolve_external_redirect(
+        c1,
+        "https://hooks.stripe.com/redirect/authenticate/src_123",
+        "http://proxy:8080",
+        spec=GOPAY_SPEC,
+    )
+    assert resolved == midtrans_url, f"expected midtrans URL, got {resolved!r}"
+    assert len(c1.calls) == 2
+
+    # 3. Also handles HTML meta-refresh / JS location redirect to Midtrans
+    c2 = _FakeClient([
+        (200, f'<html><meta http-equiv="refresh" content="0;url={midtrans_url}"></html>', {}),
+    ])
+    resolved2 = _resolve_external_redirect(c2, pm_url, "http://proxy:8080", spec=GOPAY_SPEC)
+    assert resolved2 == midtrans_url, f"expected midtrans meta-refresh URL, got {resolved2!r}"
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

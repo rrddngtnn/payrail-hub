@@ -114,9 +114,12 @@ _PIX_PATTERNS = (
 )
 
 _GOPAY_PATTERNS = (
-    r"https://[^\s\"<>]*(?:gopay|midtrans|gojek)[^\s\"<>]*",
-    r"https://[^\s\"<>]*\.stripe\.com/[^\s\"<>]*(?:gopay|qr)[^\s\"<>]*",
-    r"https://hooks\.stripe\.com/redirect/[^\s\"<>]+",
+    r"https://app\.midtrans\.com/snap/v\d+/redirection/[a-f0-9-]+",
+    r"https://[^\s\"'<>]*(?:gopay|midtrans|gojek)[^\s\"'<>]*",
+    r"gojek://[^\s\"'<>]+",
+    r"https://pm-redirects\.stripe\.com/authorize/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*\.stripe\.com/[^\s\"'<>]*(?:gopay|qr)[^\s\"'<>]*",
+    r"https://hooks\.stripe\.com/redirect/[^\s\"'<>]+",
 )
 
 _MOMO_PATTERNS = (

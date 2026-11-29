@@ -19,8 +19,15 @@ def main() -> int:
     parser.add_argument('--session-file', required=True, help='Path to session JSON or accessToken file')
     parser.add_argument('--rail', default='upi', choices=sorted(SPECS), help='Payment rail to extract (default: upi)')
     parser.add_argument('--proxy', default='', help='Override rail egress proxy')
+    parser.add_argument('--promo', default='', help='Override promo campaign ID (e.g. plus-1-month-free or off)')
+    parser.add_argument('--promo-region', default='', help='Override promo handoff region (e.g. VN, ID, or off)')
+    parser.add_argument('--verbose', action='store_true', help='Print live extraction steps')
     args = parser.parse_args()
     spec = get_spec(args.rail)
+    if args.promo:
+        os.environ[f'PAYRAIL_PROMO_{spec.rail_id.upper()}'] = args.promo
+    if args.promo_region:
+        os.environ[f'PAYRAIL_PROMO_REGION_{spec.rail_id.upper()}'] = args.promo_region
     raw = open(args.session_file, encoding='utf-8').read()
     proxy = (args.proxy or resolve_rail_proxy(spec.rail_id)).strip()
     token = resolve_upi_access_token(raw, proxy=proxy, region=spec.country)
@@ -28,10 +35,19 @@ def main() -> int:
         print('ERROR: no valid accessToken in session file', file=sys.stderr)
         return 1
     masked = _mask_proxy_url(proxy)
-    print(f'rail={spec.rail_id} country={spec.country} currency={spec.currency} proxy={masked}')
+    print(f'rail={spec.rail_id} country={spec.country} currency={spec.currency} promo={spec.resolve_promo_campaign()} promo_region={spec.resolve_promotion_region()} proxy={masked}')
     print('extracting…')
+    seen = [0]
+
+    def on_step(steps: list[dict[str, str]]) -> None:
+        if not args.verbose:
+            return
+        for item in steps[seen[0]:]:
+            print(f"  [{item.get('status')}] {item.get('name')}: {item.get('detail')}", flush=True)
+        seen[0] = len(steps)
+
     try:
-        result = extract_upi_link(raw, proxy=proxy, spec=spec)
+        result = extract_upi_link(raw, proxy=proxy, on_step=on_step, spec=spec)
     except Exception as exc:
         print(f'FAILED: {exc}', file=sys.stderr)
         return 2

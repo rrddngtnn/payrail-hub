@@ -51,7 +51,11 @@ UPI_PROMO_COUPON = os.environ.get('PAYRAIL_UPI_PROMO_COUPON') or 'plus-1-month-f
 DEFAULT_LOCAL_PROXY = ""
 UPI_SCHEME_RE = re.compile('upi://pay[^\\s\\"\'<>]*', re.I)
 STRIPE_HOSTED_RE = re.compile('https://hooks\\.stripe\\.com/redirect/[^\\s\\"\'<>]+', re.I)
+STRIPE_PM_REDIRECT_RE = re.compile('https://pm-redirects\\.stripe\\.com/authorize/[^\\s\\"\'<>]+', re.I)
+STRIPE_INTERMEDIATE_HOP_RE = re.compile('^https://(?:hooks\\.stripe\\.com/redirect/|pm-redirects\\.stripe\\.com/authorize/)', re.I)
 STRIPE_UPI_INSTRUCTIONS_RE = re.compile('https://payments\\.stripe\\.com/upi/instructions/[^\\s\\"\'<>]+', re.I)
+HTML_META_REFRESH_RE = re.compile(r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+url=([^"\'\s>]+)', re.I)
+JS_LOCATION_REDIRECT_RE = re.compile(r'(?:window\.location(?:\.href)?|location\.replace)\s*(?:=|\()\s*["\'](https?://[^"\'\s<>]+)["\']', re.I)
 SESSION_COOKIE_NAMES = ('__Secure-next-auth.session-token', 'next-auth.session-token')
 _JOB_LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
@@ -808,6 +812,9 @@ def _target_headers(base: dict[str, str], path: str, referer: str) -> dict[str, 
 def _stripe_headers(client: UpiHttpClient) -> dict[str, str]:
     return {'user-agent': client.ua, 'accept-language': client.accept_language, 'origin': 'https://js.stripe.com', 'referer': 'https://js.stripe.com/', 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform}
 
+def _redirect_nav_headers(client: UpiHttpClient) -> dict[str, str]:
+    return {'user-agent': client.ua, 'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8', 'accept-language': client.accept_language, 'referer': 'https://pay.openai.com/', 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform, 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'cross-site', 'upgrade-insecure-requests': '1'}
+
 def _import_build_sentinel_token():
     """Optional OpenAI sentinel helper. Falls back to bundled QuickJS runner if Node is available."""
     try:
@@ -977,6 +984,23 @@ def _payment_page_poll_summary(payload: Any) -> str:
         status = setup_intent.get('status')
     return f"keys=[{keys}]; state={state or '-'}; status={status or '-'}"
 
+def _is_stripe_intermediate_hop(url: str) -> bool:
+    return bool(STRIPE_INTERMEDIATE_HOP_RE.search(str(url or '').strip()))
+
+def _is_terminal_rail_url(url: str, spec: Any=None) -> bool:
+    u = str(url or '').strip()
+    if not u or _is_stripe_intermediate_hop(u):
+        return False
+    return _is_rail_url(u, spec)
+
+def _extract_terminal_rail_from_text(text: str, spec: Any=None) -> str:
+    for regex in _spec_regexes(spec):
+        for m in regex.finditer(text or ''):
+            cand = m.group(0)
+            if not _is_stripe_intermediate_hop(cand):
+                return cand
+    return ''
+
 def _find_upi_action_url(value: Any, spec: Any=None) -> str:
     if isinstance(value, dict):
         na = value.get('next_action') or {}
@@ -992,11 +1016,11 @@ def _find_upi_action_url(value: Any, spec: Any=None) -> str:
             redirect = na.get('redirect_to_url') or {}
             if isinstance(redirect, dict):
                 url = str(redirect.get('url') or '').strip()
-                if _is_upi_url(url):
+                if _is_rail_url(url, spec) or _is_stripe_intermediate_hop(url):
                     return url
         for key in ('url', 'redirect_url', 'hosted_url'):
             url = str(value.get(key) or '').strip()
-            if _is_upi_url(url):
+            if _is_rail_url(url, spec):
                 return url
         for item in value.values():
             found = _find_upi_action_url(item, spec)
@@ -1123,14 +1147,55 @@ def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[d
     ch['x-openai-target-path'] = '/backend-api/payments/checkout'
     ch['x-openai-target-route'] = '/backend-api/payments/checkout'
     ch.update(_sentinel_checkout_headers(client))
+    # webDeploymentAttestation — deployment-level proof exposed in chatgpt.com HTML (~1h valid)
+    try:
+        from .gopay_runtime import attestation_from_env, extract_attestation, jwt_account_id as _rt_account_id
+        _att = attestation_from_env()
+        if not _att:
+            _ws, _wtext, _ = client.request('GET', f'https://chatgpt.com/?promo_campaign={checkout_body.get("promo_campaign", {}).get("promo_campaign_id", "")}', headers={'accept': 'text/html,application/xhtml+xml', 'user-agent': client.ua}, proxy=checkout_proxy)
+            _att = extract_attestation(_wtext)
+        if _att:
+            ch['oai-web-deployment-attestation'] = _att
+        _acct = _rt_account_id(token)
+        if _acct:
+            ch['ChatGPT-Account-Id'] = _acct
+    except ImportError:
+        pass
     status, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout', headers=ch, json_body=checkout_body, proxy=checkout_proxy)
     checkout = _json_or_error(status, text, 'checkout create')
     cs_id = _first_string(checkout, ['checkout_session_id', 'session_id', 'id'])
-    if not cs_id.startswith('cs_'):
+    if not cs_id or not (cs_id.startswith('cs_') or cs_id.startswith('oaics_')):
         raise RuntimeError(f'checkout missing cs_id: {text[:200]}')
     processor_entity = _first_string(checkout, ['processor_entity', 'processorEntity']) or 'openai_ie'
     stripe_pk = _first_string(checkout, ['publishable_key']) or ''
     step('checkout', 'ok', f'{spec.country} bootstrap cs={cs_id}')
+
+    # OAICS sessions do not implement Stripe payment_pages/{id}/init — use the
+    # ChatGPT custom_payment_method/start endpoint directly (GoPay / amount=0).
+    if cs_id.startswith('oaics_'):
+        from .gopay_runtime import extract_gopay_redirect
+        start_body = {
+            'checkout_session_id': cs_id,
+            'processor_entity': processor_entity,
+            'payment_method_type': 'gopay',
+            'custom_payment_method_type_id': 'gopay',
+            'amount': 0,
+            'amount_minor': 0,
+            'expected_amount': 0,
+            'currency': 'idr',
+        }
+        start_headers = _target_headers(headers, '/backend-api/payments/checkout/custom_payment_method/start', f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}')
+        start_headers.update(_sentinel_checkout_headers(client))
+        st, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/custom_payment_method/start', headers=start_headers, json_body=start_body, proxy=checkout_proxy)
+        started = _json_or_error(st, text, 'oaics custom_payment_method/start')
+        redirect = extract_gopay_redirect(started)
+        if not redirect:
+            raise RuntimeError(f'oaics start returned no redirect: {text[:240]}')
+        steps.append({'name': 'provider redirect', 'status': 'ok', 'detail': redirect})
+        return {'success': True, 'ok': True, 'long_url': redirect, 'cs_id': cs_id,
+                'billing_country': spec.country, 'currency': spec.currency, 'amount': 0,
+                'rail_id': spec.rail_id, 'steps': steps}
+
     _human_pause('med')
 
     def stripe_init(active: UpiHttpClient, proxy: str) -> dict:
@@ -1157,7 +1222,9 @@ def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[d
         referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
         promo_body = {'checkout_session_id': cs_id, 'processor_entity': processor_entity, 'plan_name': checkout_body['plan_name'], 'price_interval': 'month', 'seat_quantity': 1, 'promo_campaign': {'promo_campaign_id': promo_campaign, 'is_coupon_from_query_param': False}}
         try:
-            st, text, _ = vn_client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/update', headers=_target_headers(promo_headers, '/backend-api/payments/checkout/update', referer), json_body=promo_body, proxy=promotion_proxy)
+            update_headers = _target_headers(promo_headers, '/backend-api/payments/checkout/update', referer)
+            update_headers.update(_sentinel_checkout_headers(vn_client))
+            st, text, _ = vn_client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/update', headers=update_headers, json_body=promo_body, proxy=promotion_proxy)
             promo = _json_or_error(st, text, 'checkout promotion update')
             if promo.get('success') is False:
                 raise RuntimeError(f'promotion update rejected: {text[:200]}')
@@ -1199,6 +1266,14 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     _human_pause('short')
     tax_form = {'eid': 'NA', 'tax_region[country]': spec.country, 'tax_region[postal_code]': billing.postal, 'tax_region[line1]': billing.line1, 'tax_region[city]': billing.city, 'tax_region[state]': billing.state, 'key': stripe_pk}
     client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}', headers=_stripe_headers(client), form=tax_form, proxy=provider_proxy)
+    # checkout/snapshot — billing snapshot; skipping causes approve→poll `checkout_not_active_session`
+    try:
+        snap_payload = {'snapshot': {'billing_address': {'name': billing.name, 'address': {'line1': billing.line1, 'line2': '', 'city': billing.city, 'country': spec.country, 'postal_code': billing.postal, 'state': billing.state}}}}
+        snap_headers = _target_headers(headers, '/backend-api/payments/checkout/snapshot', referer)
+        client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/snapshot', headers=snap_headers, json_body=snap_payload, proxy=provider_proxy)
+        step(f'{spec.rail_id} checkout snapshot', 'ok', 'billing snapshot submitted')
+    except Exception as _snap_exc:
+        step(f'{spec.rail_id} checkout snapshot', 'warn', str(_snap_exc)[:120])
     step(f'{spec.rail_id} Stripe tax region', 'ok', f'country={spec.country}')
     _human_pause('short')
     init = stripe_init(client, provider_proxy)
@@ -1218,7 +1293,16 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     _human_pause('long')
     sid = uuid.uuid4().hex
     confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', '')), '_stripe_version': STRIPE_VERSION, 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'version': STRIPE_RUNTIME_VERSION, 'init_checksum': _first_string(init, ['init_checksum']), 'client_attribution_metadata[client_session_id]': str(uuid.uuid4()), 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': _first_string(init, ['config_id']), 'link_brand': 'link'}
+    try:
+        from .gopay_runtime import apply_runtime_fingerprint
+        apply_runtime_fingerprint(confirm_form)
+    except ImportError:
+        pass
     st, text, _ = client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}/confirm', headers=_stripe_headers(client), form=confirm_form, proxy=provider_proxy)
+    if st == 400 and 'terms of service' in (text or '').lower() and 'consent[terms_of_service]' not in confirm_form:
+        step('stripe confirm tos', 'info', 'retrying confirm with consent[terms_of_service]=accepted')
+        confirm_form['consent[terms_of_service]'] = 'accepted'
+        st, text, _ = client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}/confirm', headers=_stripe_headers(client), form=confirm_form, proxy=provider_proxy)
     confirm = _json_or_error(st, text, 'stripe confirm')
     step('stripe confirm', 'ok', 'completed')
     _human_pause('long')
@@ -1310,25 +1394,40 @@ def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, ste
 
 def _resolve_external_redirect(client: UpiHttpClient, redirect_url: str, provider_proxy: str, *, spec: Any=None) -> str:
     current = str(redirect_url or '').strip()
-    for _ in range(5):
+    for _ in range(6):
         if not current:
             break
-        if _is_rail_url(current, spec):
+        if _is_terminal_rail_url(current, spec):
             return current
-        st, text, hdrs = client.request('GET', current, headers=_stripe_headers(client), allow_redirects=False, proxy=provider_proxy)
+        st, text, hdrs = client.request('GET', current, headers=_redirect_nav_headers(client), allow_redirects=False, proxy=provider_proxy)
+        location = hdrs.get('location', '').strip()
+        if st in (301, 302, 303, 307, 308) and location:
+            next_url = urljoin(current, location)
+            if _is_terminal_rail_url(next_url, spec):
+                return next_url
+            if next_url == current:
+                break
+            current = next_url
+            continue
         try:
             body_json = json.loads(text) if text.strip().startswith('{') else {}
         except json.JSONDecodeError:
             body_json = {}
-        found = _extract_rail_from_text(text, spec) or _find_upi_action_url(body_json, spec)
+        found = _extract_terminal_rail_from_text(text, spec)
         if found:
             return found
-        location = hdrs.get('location', '')
-        if st in (301, 302, 303, 307, 308) and location:
-            current = urljoin(current, location)
-            if _is_rail_url(current, spec):
-                return current
-            continue
+        if body_json:
+            cand = _find_upi_action_url(body_json, spec)
+            if cand and _is_terminal_rail_url(cand, spec):
+                return cand
+        meta_m = HTML_META_REFRESH_RE.search(text or '') or JS_LOCATION_REDIRECT_RE.search(text or '')
+        if meta_m:
+            next_url = urljoin(current, meta_m.group(1).strip())
+            if _is_terminal_rail_url(next_url, spec):
+                return next_url
+            if next_url != current:
+                current = next_url
+                continue
         break
     return ''
 
