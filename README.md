@@ -78,8 +78,13 @@ Copy `.env.example` to `.env` (production: `/opt/payrail/.env`) and fill in:
 | `PAYRAIL_PROXY_<RAIL>` / `<RAIL>_LINK_PROXY` | Per-rail egress proxy override (e.g. `UPI_LINK_PROXY`, `IDEAL_LINK_PROXY`, `PIX_LINK_PROXY`, `GOPAY_LINK_PROXY`, `MOMO_LINK_PROXY`) |
 | `PAYRAIL_PROMOTION_PROXY` / `UPI_LINK_PROMOTION_PROXY` | Dedicated promo-region exit proxy URL (used by promo handoff rails like UPI) |
 | `PAYRAIL_AMOUNT_MAX_<RAIL>` | Optional Stripe minor-unit amount cap (`none` to disable) |
-| `PAYRAIL_PLAN_NAME` | Target checkout plan slug (default `chatgptplusplan`) |
+| `PAYRAIL_PLAN_NAME` / `PAYRAIL_PLAN_NAME_<RAIL>` | Target checkout plan slug (default `chatgptplusplan`) |
+| `PAYRAIL_DEFAULT_RAIL` | Optional default rail when omitted on `POST /api/extract` |
 | `PAYRAIL_PRECHECK_TIMEOUT` | Account pre-check HTTP timeout in seconds (default `12`) |
+| `PAYRAIL_SENTINEL_VERSION` | Optional Sentinel SDK version override (auto-discovered by default) |
+| `PAYRAIL_NODE_PATH` | Optional Node.js binary path for the QuickJS Sentinel bridge (default `node`) |
+| `PAYRAIL_QUICKJS_SENTINEL` | Set to `0` to disable the bundled QuickJS Sentinel bridge |
+| `PAYRAIL_BILLING_*` | Generic billing identity overrides (`PAYRAIL_BILLING_NAME`, `LINE1`, `CITY`, `STATE`, `POSTAL`, `PHONE`; per-rail `<RAIL>_BILLING_*` takes precedence) |
 
 Optional proxy-specific file: copy `env_upi_link.txt.example` to `env_upi_link.txt`.
 

@@ -44,9 +44,9 @@ class RailSpec:
     #: accept-language for the checkout country client
     accept_language: str = ""
     #: promo campaign (None = no promo step; rail extracts a full-price link)
-    promo_campaign_id: str | None = "plus-1-month-free"
+    promo_campaign_id: str | None = None
     #: promotion region used to apply the promo (None = skip handoff)
-    promotion_region: str | None = "VN"
+    promotion_region: str | None = None
     #: display label for UI/API discovery
     label: str = ""
     #: primary env var holding this rail's egress proxy
@@ -59,12 +59,18 @@ class RailSpec:
     custom_method_id: str = ""
     #: default checkout UI mode ("custom" or "hosted")
     checkout_ui_mode: str = "custom"
+    #: optional default checkout plan slug (e.g. "chatgptplusplan")
+    plan_name: str = ""
     #: whether promo_campaign_id was explicitly overridden at runtime (bypasses env)
     _promo_explicit: bool = False
     #: whether promotion_region was explicitly overridden at runtime (bypasses env)
     _promo_region_explicit: bool = False
     #: whether amount_policy_max was explicitly overridden at runtime (bypasses env)
     _amount_max_explicit: bool = False
+    #: whether return_url_host was explicitly overridden at runtime (bypasses env)
+    _return_url_host_explicit: bool = False
+    #: whether plan_name was explicitly overridden at runtime (bypasses env)
+    _plan_name_explicit: bool = False
 
     def display_label(self) -> str:
         return self.label or self.rail_id.upper()
@@ -105,11 +111,25 @@ class RailSpec:
         val = str(override or "").strip()
         if val:
             return "" if _is_disabled_value(val) else val
+        if self._return_url_host_explicit:
+            return self.return_url_host
         for key in (f"PAYRAIL_RETURN_URL_HOST_{self.rail_id.upper()}", "PAYRAIL_RETURN_URL_HOST"):
             env_val = os.environ.get(key, "").strip()
             if env_val:
                 return "" if _is_disabled_value(env_val) else env_val
         return self.return_url_host
+
+    def resolve_plan_name(self, override: str | None = None) -> str:
+        val = str(override or "").strip()
+        if val:
+            return val
+        if self._plan_name_explicit and self.plan_name:
+            return self.plan_name
+        for key in (f"PAYRAIL_PLAN_NAME_{self.rail_id.upper()}", "PAYRAIL_PLAN_NAME"):
+            env_val = os.environ.get(key, "").strip()
+            if env_val:
+                return env_val
+        return self.plan_name or "chatgptplusplan"
 
     def resolve_custom_method_id(self, override: str = "") -> str:
         val = str(override or "").strip()
@@ -176,6 +196,12 @@ class RailSpec:
         if "return_url_host" in options and options["return_url_host"] is not None:
             raw_h = str(options["return_url_host"]).strip()
             updates["return_url_host"] = "" if _is_disabled_value(raw_h) else raw_h
+            updates["_return_url_host_explicit"] = True
+        if "plan_name" in options and options["plan_name"] is not None:
+            raw_plan = str(options["plan_name"]).strip()
+            if raw_plan:
+                updates["plan_name"] = raw_plan
+                updates["_plan_name_explicit"] = True
         if "custom_method_id" in options and options["custom_method_id"] is not None:
             updates["custom_method_id"] = str(options["custom_method_id"]).strip()
         if "checkout_ui_mode" in options and options["checkout_ui_mode"] is not None:
@@ -188,7 +214,7 @@ class RailSpec:
         return replace(self, **updates) if updates else self
 
     def checkout_body(self, plan_name: str | None = None, *, ui_mode: str = "") -> dict:
-        plan = (plan_name or os.environ.get("PAYRAIL_PLAN_NAME", "")).strip() or "chatgptplusplan"
+        plan = self.resolve_plan_name(plan_name)
         promo = self.resolve_promo_campaign()
         return {
             "entry_point": "all_plans_pricing_modal",
@@ -253,6 +279,8 @@ UPI_SPEC = RailSpec(
     amount_policy_max=50000,
     url_patterns=_UPI_PATTERNS,
     accept_language="en-IN,en;q=0.9,hi;q=0.8",
+    promo_campaign_id="plus-1-month-free",
+    promotion_region="VN",
 )
 
 IDEAL_SPEC = RailSpec(

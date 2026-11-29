@@ -196,6 +196,17 @@ def test_build_intent_url_shapes():
     url_inferred = build_intent_url("", "seti_auto", "pk_live_abc", "seti_auto_secret_1")
     assert url_inferred == "https://api.stripe.com/v1/setup_intents/seti_auto?key=pk_live_abc&client_secret=seti_auto_secret_1"
 
+    url_from_payload = build_intent_url(
+        "payment_intent",
+        "pi_from_payload",
+        "pk_live_abc",
+        payload={"payment_intent": {"id": "pi_from_payload", "client_secret": "pi_from_payload_secret_abc"}},
+    )
+    assert url_from_payload == (
+        "https://api.stripe.com/v1/payment_intents/pi_from_payload"
+        "?key=pk_live_abc&client_secret=pi_from_payload_secret_abc"
+    )
+
     with pytest.raises(ValueError):
         build_intent_url("unknown_kind", "x_1", "pk_live_abc")
     with pytest.raises(ValueError):
@@ -237,6 +248,26 @@ def test_extract_intent_redirect_universal_structures_and_regex():
         }
     }
     assert extract_intent_redirect(p2_qr_only) == "upi://pay?pa=merchant@bank&am=10"
+
+    # 2b. next_action.display_upi_qr_code
+    p2_display = {
+        "next_action": {
+            "display_upi_qr_code": {
+                "hosted_instructions_url": "https://payments.stripe.com/upi/instructions/display123",
+                "qr_code": {"data": "upi://pay?pa=merchant@bank&am=20"},
+            }
+        }
+    }
+    assert extract_intent_redirect(p2_display) == "https://payments.stripe.com/upi/instructions/display123"
+
+    p2_display_qr = {
+        "next_action": {
+            "display_upi_qr_code": {
+                "qr_code": {"image_url_png": "https://payments.stripe.com/upi/qr/img.png"},
+            }
+        }
+    }
+    assert extract_intent_redirect(p2_display_qr) == "https://payments.stripe.com/upi/qr/img.png"
 
     # 3. Other rail next_action (e.g. Pix / iDEAL / Midtrans) — rail-agnostic
     p3 = {
@@ -291,6 +322,13 @@ def test_precheck_empty_and_expired_jwt_no_network(monkeypatch):
     assert res_empty["reason"] == "empty-token"
     assert res_empty["needs_proxy"] is False
 
+    res_invalid = asyncio.run(precheck.precheck_account("not-a-valid-jwt-token"))
+    assert res_invalid["ok"] is False
+    assert res_invalid["token_ok"] is False
+    assert res_invalid["eligible"] is False
+    assert res_invalid["reason"] == "invalid-token-format"
+    assert res_invalid["needs_proxy"] is False
+
     expired_jwt = _valid_jwt(email="expired@example.com", account_id="acct_exp", ttl_sec=-60)
     res_exp = asyncio.run(precheck.precheck_account(expired_jwt))
     assert res_exp["ok"] is False
@@ -311,11 +349,14 @@ def test_precheck_free_account_eligible(monkeypatch):
         if "accounts/check" in url:
             return (200, json.dumps({"accounts": [{"plan_type": "free", "account_id": "acct_free_1"}]}))
         if "promo_campaign/check_coupon" in url:
-            assert "coupon=plus-1-month-free" in url
+            assert f"coupon={precheck.DEFAULT_COUPON}" in url
             assert "is_coupon_from_query_param=true" in url
             return (200, json.dumps({"state": "eligible"}))
         raise AssertionError(f"unexpected url: {url}")
 
+    for k in list(os.environ):
+        if k.startswith("PAYRAIL_PROMO"):
+            monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(precheck, "_http_get", fake_get)
     monkeypatch.setenv("PAYRAIL_PRECHECK_TIMEOUT", "7")
 
@@ -454,6 +495,32 @@ def test_precheck_coupon_check_failed_and_network_error(monkeypatch):
     assert res_net["eligible"] is False
     assert res_net["reason"] == "fetch-error"
     assert res_net["needs_proxy"] is True
+
+
+def test_precheck_coupon_env_and_promo_id_alias(monkeypatch):
+    seen_urls: list[str] = []
+
+    def fake_get(url: str, *, headers: dict, proxy: str = "", timeout: float = 12.0):
+        seen_urls.append(url)
+        if "accounts/check" in url:
+            return (200, json.dumps({"accounts": [{"plan_type": "free"}]}))
+        return (200, json.dumps({"state": "eligible"}))
+
+    for k in list(os.environ):
+        if k.startswith("PAYRAIL_PROMO"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(precheck, "_http_get", fake_get)
+    monkeypatch.setenv("PAYRAIL_PROMO", "global-promo")
+    monkeypatch.setenv("PAYRAIL_PROMO_GOPAY", "gopay-promo")
+
+    tok = _valid_jwt(email="alias@example.com")
+    res_rail = asyncio.run(precheck.precheck_account(tok, rail="gopay"))
+    assert res_rail["ok"] is True
+    assert "coupon=gopay-promo" in seen_urls[-1]
+
+    res_alias = asyncio.run(precheck.precheck_account(tok, promoId="alias-promo"))
+    assert res_alias["ok"] is True
+    assert "coupon=alias-promo" in seen_urls[-1]
 
 
 def test_precheck_accepts_session_json(monkeypatch):

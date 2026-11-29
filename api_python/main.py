@@ -17,7 +17,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import config as app_config
 from .db import cleanup_database, get_primary_db, init_database
-from .precheck import DEFAULT_COUPON as PRECHECK_DEFAULT_COUPON, precheck_account_sync
+from .precheck import (
+    DEFAULT_COUPON as PRECHECK_DEFAULT_COUPON,
+    precheck_account_sync,
+    resolve_default_coupon,
+)
 from .rail_specs import SPECS, build_custom_spec, get_spec
 from .rails import RAILS, bootstrap_default_rails, get_rail
 from .portal_tools_service import sanitize_upi_extract_message
@@ -59,9 +63,13 @@ class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=512)
 
 
+def _default_rail_id() -> str:
+    return str(os.environ.get("PAYRAIL_DEFAULT_RAIL", "") or "").strip().lower()
+
+
 class ExtractBody(BaseModel):
     access_token: str = Field(min_length=20, max_length=200_000)
-    rail: str = Field(default="upi", min_length=1, max_length=32)
+    rail: str | None = Field(default=None, min_length=1, max_length=32)
     proxy: str | None = Field(default=None, max_length=512)
     promotion_proxy: str | None = Field(default=None, max_length=512)
     country: str | None = Field(default=None, max_length=8)
@@ -95,7 +103,9 @@ class ModeBody(BaseModel):
 
 class PrecheckBody(BaseModel):
     access_token: str = Field(min_length=20, max_length=200_000)
-    coupon: str | None = Field(default=PRECHECK_DEFAULT_COUPON, max_length=128)
+    rail: str | None = Field(default=None, max_length=32)
+    coupon: str | None = Field(default=None, max_length=128)
+    promoId: str | None = Field(default=None, max_length=128)
     proxy: str | None = Field(default=None, max_length=512)
 
 
@@ -252,22 +262,17 @@ async def list_rails(request: Request):
 @app.get("/api/config")
 async def config(request: Request):
     require_user(request)
-    india = resolve_upi_proxy()
-    promotion = resolve_upi_promotion_proxy(india)
-    dedicated_promotion = str(
-        os.environ.get("PAYRAIL_PROMOTION_PROXY")
-        or os.environ.get("UPI_LINK_PROMOTION_PROXY")
-        or ""
-    ).strip()
+    rails_list = _rail_status_list()
+    upi_entry = next((r for r in rails_list if r.get("rail_id") == "upi"), None)
     return {
         "success": True,
         "mode": get_upi_link_submit_override(),
-        "india_proxy_configured": bool(india),
-        "promotion_proxy_configured": bool(dedicated_promotion),
-        "india_proxy_masked": _mask_proxy(india),
-        "promotion_proxy_masked": _mask_proxy(promotion),
+        "india_proxy_configured": bool(upi_entry.get("proxy_configured")) if upi_entry else False,
+        "promotion_proxy_configured": bool(upi_entry.get("promotion_proxy_configured")) if upi_entry else False,
+        "india_proxy_masked": str(upi_entry.get("proxy_masked") or "") if upi_entry else "",
+        "promotion_proxy_masked": str(upi_entry.get("promotion_proxy_masked") or "") if upi_entry else "",
         "hourly_limit": HOURLY_LIMIT,
-        "rails": _rail_status_list(),
+        "rails": rails_list,
     }
 
 
@@ -299,12 +304,28 @@ async def precheck(request: Request, body: PrecheckBody):
     require_user(request)
     require_csrf(request)
     proxy = str(body.proxy or "").strip()
-    coupon = PRECHECK_DEFAULT_COUPON if body.coupon is None else str(body.coupon).strip()
+    rail_id = str(body.rail or "").strip().lower()
+    spec = None
+    if rail_id:
+        if rail_id not in SPECS:
+            raise HTTPException(status_code=400, detail=f"Unsupported rail: {rail_id}")
+        spec = get_spec(rail_id)
+        if not proxy:
+            proxy = resolve_rail_proxy(spec.rail_id, spec=spec)
+    explicit_coupon = body.coupon if body.coupon is not None else body.promoId
+    if explicit_coupon is not None:
+        coupon = str(explicit_coupon).strip()
+    elif spec is not None:
+        coupon = str(spec.resolve_promo_campaign() or "").strip()
+    else:
+        coupon = resolve_default_coupon(rail=rail_id)
     result = await asyncio.to_thread(
         precheck_account_sync,
         body.access_token.strip(),
         proxy,
         coupon=coupon,
+        rail=rail_id,
+        spec=spec,
     )
     return {"success": True, **result}
 
@@ -316,7 +337,9 @@ async def extract(request: Request, body: ExtractBody):
     if get_upi_link_submit_override() == "offline":
         raise HTTPException(status_code=503, detail="Extraction is under maintenance")
     bootstrap_default_rails()
-    rail_id = body.rail.strip().lower()
+    rail_id = str(body.rail or _default_rail_id()).strip().lower()
+    if not rail_id:
+        raise HTTPException(status_code=400, detail="rail is required (or set PAYRAIL_DEFAULT_RAIL)")
     options = body.to_options()
     custom_spec = None
     if rail_id == "custom":

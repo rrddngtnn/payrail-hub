@@ -47,6 +47,7 @@ const UpiLinkAdminDashboard = ({
 }) => {
   const [submitMode, setSubmitMode] = useState('online');
   const [submitModeSaving, setSubmitModeSaving] = useState(false);
+  const [railProxies, setRailProxies] = useState([]);
   const [proxyMasked, setProxyMasked] = useState('');
   const [promotionProxyMasked, setPromotionProxyMasked] = useState('');
   const [proxyLoading, setProxyLoading] = useState(false);
@@ -82,6 +83,18 @@ const UpiLinkAdminDashboard = ({
     if (!apiBase || !fetchAdminAuthed) return;
     setProxyLoading(true);
     try {
+      const railsRes = await fetchAdminAuthed(
+        `${apiBase}/api/rails?t=${Date.now()}`,
+        fetchOpts('GET', null, true),
+      );
+      if (railsRes.ok) {
+        const railsData = await railsRes.json();
+        const list = Array.isArray(railsData?.rails) ? railsData.rails : [];
+        setRailProxies(list);
+        if (list.length > 0) {
+          return;
+        }
+      }
       const res = await fetchAdminAuthed(
         `${apiBase}/api/settings/upi-link-proxy?t=${Date.now()}`,
         fetchOpts('GET', null, true),
@@ -91,6 +104,7 @@ const UpiLinkAdminDashboard = ({
       setProxyMasked(String(data?.proxyMasked || '').trim());
       setPromotionProxyMasked(String(data?.promotionProxyMasked || '').trim());
     } catch {
+      setRailProxies([]);
       setProxyMasked('');
       setPromotionProxyMasked('');
     } finally {
@@ -341,21 +355,52 @@ const UpiLinkAdminDashboard = ({
                 {proxyLoading ? <span className="text-xs text-slate-400">Loading…</span> : null}
               </div>
               <p className="mb-3 text-sm text-slate-600">
-                Flow: <strong>India</strong> checkout → <strong>Vietnam</strong> promo (dedicated IP + vi-VN) → cool-down then <strong>re-enter India</strong> (new oai-did / new egress) → UPI / approve. Configure via <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">env_upi_link.txt</code> or environment variables.
+                Per-rail egress and promotion proxies loaded from server environment variables (<code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">PAYRAIL_PROXY</code> / <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">PAYRAIL_PROXY_&lt;RAIL&gt;</code> / <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">PAYRAIL_PROMOTION_PROXY</code>).
               </p>
-              <div className="space-y-2">
-                <div>
-                  <p className="mb-1 text-xs font-semibold text-slate-500">India UPI proxy (UPI_LINK_PROXY)</p>
-                  <code className="block break-all rounded-xl border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs text-slate-700">
-                    {proxyMasked || '(not configured)'}
-                  </code>
-                </div>
-                <div>
-                  <p className="mb-1 text-xs font-semibold text-slate-500">Vietnam promo proxy (UPI_LINK_PROMOTION_PROXY)</p>
-                  <code className="block break-all rounded-xl border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs text-slate-700">
-                    {promotionProxyMasked || '(not configured)'}
-                  </code>
-                </div>
+              <div className="space-y-3">
+                {railProxies.length > 0 ? (
+                  railProxies.map((item) => (
+                    <div key={item.rail_id} className="space-y-2">
+                      <div>
+                        <p className="mb-1 text-xs font-semibold text-slate-500">
+                          {item.label || String(item.rail_id || '').toUpperCase()}
+                          {item.country ? ` (${item.country})` : ''} egress proxy
+                        </p>
+                        <code className="block break-all rounded-xl border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs text-slate-700">
+                          {item.proxy_masked || '(not configured)'}
+                        </code>
+                      </div>
+                      {item.requires_promotion_proxy ? (
+                        <div>
+                          <p className="mb-1 text-xs font-semibold text-slate-500">
+                            {item.label || String(item.rail_id || '').toUpperCase()} promo proxy
+                            {item.promotion_region ? ` (${item.promotion_region})` : ''}
+                          </p>
+                          <code className="block break-all rounded-xl border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs text-slate-700">
+                            {item.promotion_proxy_masked || '(not configured)'}
+                          </code>
+                        </div>
+                      ) : null}
+                    </div>
+                  ))
+                ) : (
+                  <>
+                    <div>
+                      <p className="mb-1 text-xs font-semibold text-slate-500">Egress proxy</p>
+                      <code className="block break-all rounded-xl border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs text-slate-700">
+                        {proxyMasked || '(not configured)'}
+                      </code>
+                    </div>
+                    {promotionProxyMasked ? (
+                      <div>
+                        <p className="mb-1 text-xs font-semibold text-slate-500">Promotion proxy</p>
+                        <code className="block break-all rounded-xl border border-slate-200 bg-white px-3 py-2.5 font-mono text-xs text-slate-700">
+                          {promotionProxyMasked}
+                        </code>
+                      </div>
+                    ) : null}
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -428,7 +473,7 @@ const UpiLinkAdminDashboard = ({
                       <div className="flex flex-wrap gap-4">
                         <div>
                           <dt className="mb-1 text-xs font-medium text-slate-500">Rail</dt>
-                          <dd className="font-mono uppercase text-slate-800">{row.railId || row.rail_id || 'upi'}</dd>
+                          <dd className="font-mono uppercase text-slate-800">{row.railId || row.rail_id || '—'}</dd>
                         </div>
                         <div>
                           <dt className="mb-1 text-xs font-medium text-slate-500">Promo eligibility</dt>
@@ -436,7 +481,7 @@ const UpiLinkAdminDashboard = ({
                         </div>
                         <div>
                           <dt className="mb-1 text-xs font-medium text-slate-500">Currency</dt>
-                          <dd className="text-slate-800">{row.currency || 'INR'}</dd>
+                          <dd className="text-slate-800">{row.currency || '—'}</dd>
                         </div>
                       </div>
                       <div>
@@ -492,7 +537,7 @@ const UpiLinkAdminDashboard = ({
                           {formatDateTime(row.timestamp)}
                         </td>
                         <td className="whitespace-nowrap px-3 py-3 font-mono text-xs uppercase text-slate-700">
-                          {row.railId || row.rail_id || 'upi'} ({row.currency || 'INR'})
+                          {row.railId || row.rail_id || '—'}{row.currency ? ` (${row.currency})` : ''}
                         </td>
                         <td className="max-w-[220px] px-3 py-3 font-mono text-xs text-slate-600">
                           <span className="block truncate" title={row.userId || ''}>{row.userId || '—'}</span>

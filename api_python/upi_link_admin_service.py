@@ -7,6 +7,7 @@ from typing import Any
 
 from .db import get_primary_db
 from .portal_tools_service import sanitize_upi_extract_message
+from .rail_specs import SPECS
 
 
 UPI_LINK_SUBMIT_OVERRIDE_SETTING_ID = "upi_link_submit_override"
@@ -58,16 +59,21 @@ def set_upi_link_submit_override(mode: str) -> str:
     return normalized
 
 
+def _spec_currency(rail_id: str) -> str:
+    spec = SPECS.get(str(rail_id or "").strip().lower())
+    return spec.currency if spec else ""
+
+
 def insert_upi_link_record(
     *,
     job_id: str,
-    rail_id: str = "upi",
+    rail_id: str = "",
     user_id: str = "",
     email: str = "",
     promo_state: str = "",
     status: str = "processing",
     long_url: str = "",
-    currency: str = "INR",
+    currency: str = "",
     result_message: str = "",
     result_message_raw: str = "",
     steps_json: str = "",
@@ -76,7 +82,8 @@ def insert_upi_link_record(
     amount: int | None = None,
 ) -> str:
     record_id = str(job_id or uuid.uuid4().hex).strip() or uuid.uuid4().hex
-    normalized_rail = str(rail_id or "upi").strip().lower()[:32] or "upi"
+    normalized_rail = str(rail_id or "").strip().lower()[:32]
+    normalized_currency = str(currency or _spec_currency(normalized_rail)).strip().upper()[:8]
     normalized_status = str(status or "processing").strip().lower()
     if normalized_status not in {"processing", "completed", "failed"}:
         normalized_status = "processing"
@@ -118,7 +125,7 @@ def insert_upi_link_record(
                 normalized_status,
                 url or None,
                 _mask_url(url),
-                str(currency or "INR")[:8] or "INR",
+                normalized_currency,
                 message,
                 raw[:8000] or None,
                 str(steps_json or "") or None,
@@ -137,7 +144,7 @@ def finalize_upi_link_record(
     status: str,
     rail_id: str | None = None,
     long_url: str = "",
-    currency: str = "INR",
+    currency: str | None = None,
     result_message: str = "",
     result_message_raw: str = "",
     steps_json: str = "",
@@ -154,57 +161,41 @@ def finalize_upi_link_record(
     raw = sanitize_upi_extract_message(result_message_raw or result_message)
     message = sanitize_upi_extract_message(result_message or raw)[:512]
     url = str(long_url or "").strip()
+    set_clauses = [
+        "status = ?",
+        "long_url = ?",
+        "long_url_masked = ?",
+        "result_message = ?",
+        "result_message_raw = ?",
+        "steps_json = ?",
+        "debug_json = ?",
+        "fail_stage = ?",
+        "amount = ?",
+    ]
+    params: list[Any] = [
+        normalized_status,
+        url or None,
+        _mask_url(url),
+        message,
+        raw[:8000] or None,
+        str(steps_json or "") or None,
+        str(debug_json or "") or None,
+        str(fail_stage or "")[:64],
+        amount,
+    ]
+    if rail_id is not None and str(rail_id).strip():
+        set_clauses.insert(0, "rail_id = ?")
+        params.insert(0, str(rail_id).strip().lower()[:32])
+    if currency is not None and str(currency).strip():
+        set_clauses.append("currency = ?")
+        params.append(str(currency).strip().upper()[:8])
+    set_clauses.append("updated_at = CURRENT_TIMESTAMP")
+    params.append(record_id)
     with get_primary_db() as conn:
-        if rail_id:
-            normalized_rail = str(rail_id).strip().lower()[:32] or "upi"
-            conn.execute(
-                """
-                UPDATE upi_link_extractions
-                SET rail_id = ?, status = ?, long_url = ?, long_url_masked = ?, currency = ?,
-                    result_message = ?, result_message_raw = ?, steps_json = ?,
-                    debug_json = ?, fail_stage = ?, amount = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    normalized_rail,
-                    normalized_status,
-                    url or None,
-                    _mask_url(url),
-                    str(currency or "INR")[:8] or "INR",
-                    message,
-                    raw[:8000] or None,
-                    str(steps_json or "") or None,
-                    str(debug_json or "") or None,
-                    str(fail_stage or "")[:64],
-                    amount,
-                    record_id,
-                ),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE upi_link_extractions
-                SET status = ?, long_url = ?, long_url_masked = ?, currency = ?,
-                    result_message = ?, result_message_raw = ?, steps_json = ?,
-                    debug_json = ?, fail_stage = ?, amount = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (
-                    normalized_status,
-                    url or None,
-                    _mask_url(url),
-                    str(currency or "INR")[:8] or "INR",
-                    message,
-                    raw[:8000] or None,
-                    str(steps_json or "") or None,
-                    str(debug_json or "") or None,
-                    str(fail_stage or "")[:64],
-                    amount,
-                    record_id,
-                ),
-            )
+        conn.execute(
+            f"UPDATE upi_link_extractions SET {', '.join(set_clauses)} WHERE id = ?",
+            params,
+        )
         conn.commit()
 
 
@@ -251,18 +242,20 @@ def list_upi_link_records(*, search: str = "", rail: str = "", limit: int = 80, 
                 item[target] = parsed if isinstance(parsed, type(fallback)) else fallback
             except (TypeError, json.JSONDecodeError):
                 item[target] = fallback
+        row_rail = str(item.get("rail_id") or "").strip().lower()
+        row_currency = str(item.get("currency") or "").strip() or _spec_currency(row_rail)
         items.append(
             {
                 "id": item.get("id"),
                 "job_id": item.get("job_id") or item.get("id"),
-                "rail_id": item.get("rail_id") or "upi",
+                "rail_id": row_rail,
                 "user_id": item.get("user_id") or "",
                 "email": item.get("email") or "",
                 "promo_state": item.get("promo_state") or "",
                 "status": item.get("status") or "",
                 "long_url": item.get("long_url") or "",
                 "long_url_masked": item.get("long_url_masked") or "",
-                "currency": item.get("currency") or "INR",
+                "currency": row_currency,
                 "message": item.get("result_message") or "",
                 "message_raw": item.get("result_message_raw") or "",
                 "fail_stage": item.get("fail_stage") or "",

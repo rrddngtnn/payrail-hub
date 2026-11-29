@@ -21,6 +21,40 @@ COUPON_CHECK_URL = "https://chatgpt.com/backend-api/promo_campaign/check_coupon"
 DEFAULT_COUPON = "plus-1-month-free"
 DEFAULT_PRECHECK_TIMEOUT = 12.0
 
+
+def _is_disabled_coupon(raw: Any) -> bool:
+    return str(raw or "").strip().lower() in ("none", "off", "0", "false", "unlimited")
+
+
+def resolve_default_coupon(rail: str = "", *, spec: Any = None) -> str:
+    """Resolve default promo coupon at call time from rail spec or env vars."""
+    if spec is not None and hasattr(spec, "resolve_promo_campaign"):
+        resolved = spec.resolve_promo_campaign()
+        return str(resolved or "").strip()
+    rid = str(rail or "").strip().upper()
+    if rid:
+        env_val = str(os.environ.get(f"PAYRAIL_PROMO_{rid}", "") or "").strip()
+        if env_val:
+            return "" if _is_disabled_coupon(env_val) else env_val
+    global_env = str(os.environ.get("PAYRAIL_PROMO", "") or "").strip()
+    if global_env:
+        return "" if _is_disabled_coupon(global_env) else global_env
+    if rid:
+        try:
+            from .rail_specs import get_spec
+            resolved = get_spec(rid).resolve_promo_campaign()
+            return str(resolved or "").strip()
+        except Exception:
+            pass
+    return DEFAULT_COUPON
+
+
+def _is_valid_jwt_format(token: str) -> bool:
+    parts = token.split(".")
+    if len(parts) != 3 or not all(parts):
+        return False
+    return bool(_decode_jwt_payload(token))
+
 PAID_PLAN_TYPES = frozenset(
     {
         "plus",
@@ -323,12 +357,23 @@ def precheck_account_sync(
     access_token: str,
     proxy: str = "",
     *,
-    coupon: str = DEFAULT_COUPON,
+    coupon: str | None = None,
+    promoId: str | None = None,
+    rail: str = "",
+    spec: Any = None,
 ) -> dict[str, Any]:
     """Synchronous implementation of account pre-check (never raises on network errors)."""
     token, hint_email = _extract_token_and_hint_email(access_token)
     if not token:
         return _make_result(ok=False, token_ok=False, reason="empty-token")
+
+    if not _is_valid_jwt_format(token):
+        return _make_result(
+            ok=False,
+            token_ok=False,
+            reason="invalid-token-format",
+            email=hint_email,
+        )
 
     jwt_email, jwt_account_id, exp = _jwt_claims(token)
     email = jwt_email or hint_email
@@ -412,8 +457,14 @@ def precheck_account_sync(
             needs_proxy=False,
         )
 
-    coupon_slug = str(coupon or "").strip()
-    if not coupon_slug or coupon_slug.lower() in ("none", "off", "false"):
+    if coupon is not None:
+        raw_coupon = coupon
+    elif promoId is not None:
+        raw_coupon = promoId
+    else:
+        raw_coupon = resolve_default_coupon(rail=rail, spec=spec)
+    coupon_slug = str(raw_coupon or "").strip()
+    if not coupon_slug or _is_disabled_coupon(coupon_slug):
         return _make_result(
             ok=True,
             token_ok=True,
@@ -566,7 +617,10 @@ async def precheck_account(
     access_token: str,
     proxy: str = "",
     *,
-    coupon: str = DEFAULT_COUPON,
+    coupon: str | None = None,
+    promoId: str | None = None,
+    rail: str = "",
+    spec: Any = None,
 ) -> dict[str, Any]:
     """Run account pre-check off the event loop via ``asyncio.to_thread``."""
     return await asyncio.to_thread(
@@ -574,4 +628,7 @@ async def precheck_account(
         access_token,
         proxy,
         coupon=coupon,
+        promoId=promoId,
+        rail=rail,
+        spec=spec,
     )

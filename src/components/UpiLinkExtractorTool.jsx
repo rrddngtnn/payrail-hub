@@ -36,7 +36,7 @@ export default function UpiLinkExtractorTool({
     csrfToken = '',
     ensureCsrfToken,
     onCsrfToken,
-    defaultRail = 'upi',
+    defaultRail = '',
     rails = null,
     endpoints = {},
 }) {
@@ -44,22 +44,23 @@ export default function UpiLinkExtractorTool({
         mode: endpoints.mode || '/api/settings/upi-link-submit-override',
         extract: endpoints.extract || '/api/portal/tools/upi-link/extract',
         status: endpoints.status || '/api/portal/tools/upi-link/status',
+        rails: endpoints.rails || '/api/rails',
     };
-    const [rail, setRail] = useState(String(defaultRail || 'upi').toLowerCase());
+    const [fetchedRails, setFetchedRails] = useState([]);
     const availableRails = useMemo(() => (
-        Array.isArray(rails) && rails.length > 0
-            ? rails
-            : [
-                { rail_id: 'upi', label: 'UPI (India)', currency: 'INR' },
-                { rail_id: 'ideal', label: 'iDEAL (Netherlands)', currency: 'EUR' },
-                { rail_id: 'pix', label: 'Pix (Brazil)', currency: 'BRL' },
-                { rail_id: 'gopay', label: 'GoPay (Indonesia)', currency: 'IDR' },
-                { rail_id: 'momo', label: 'MoMo (Vietnam)', currency: 'VND' },
-            ]
-    ), [rails]);
+        Array.isArray(rails) && rails.length > 0 ? rails : fetchedRails
+    ), [rails, fetchedRails]);
+    const [rail, setRail] = useState(() => {
+        const explicit = String(defaultRail || '').trim().toLowerCase();
+        if (explicit) return explicit;
+        if (Array.isArray(rails) && rails.length > 0 && rails[0]?.rail_id) {
+            return String(rails[0].rail_id).toLowerCase();
+        }
+        return '';
+    });
     const usage = useMemo(() => gptToolUsageBundle('en', 'upiLink', rail), [rail]);
 
-    const railUpper = rail.toUpperCase();
+    const railUpper = (rail || 'PAYMENT').toUpperCase();
     const text = {
         title: `PayRail — ${railUpper} Payment Link`,
         railLabel: 'Payment Rail',
@@ -149,6 +150,29 @@ export default function UpiLinkExtractorTool({
     useEffect(() => () => {
         if (pollRef.current) clearInterval(pollRef.current);
     }, []);
+
+    useEffect(() => {
+        if (Array.isArray(rails) && rails.length > 0) return;
+        fetch(`${apiBase}${ep.rails}?t=${Date.now()}`, buildGetOpts())
+            .then((r) => (r.ok ? r.json() : {}))
+            .then((data) => {
+                const list = Array.isArray(data?.rails) ? data.rails : [];
+                setFetchedRails(list);
+                if (list.length > 0) {
+                    setRail((prev) => {
+                        if (prev && list.some((item) => item?.rail_id === prev)) return prev;
+                        return String(list[0].rail_id || '').toLowerCase();
+                    });
+                }
+            })
+            .catch(() => {});
+    }, [apiBase, buildGetOpts, ep.rails, rails]);
+
+    useEffect(() => {
+        if (!rail && availableRails.length > 0 && availableRails[0]?.rail_id) {
+            setRail(String(availableRails[0].rail_id).toLowerCase());
+        }
+    }, [availableRails, rail]);
 
     useEffect(() => {
         if (!apiBase) return;

@@ -60,17 +60,33 @@ def test_resolve_rail_proxy_precedence():
                 os.environ["VERIFY_APP_ROOT"] = prev_root
 
 
+def _clear_payrail_override_env() -> dict[str, str]:
+    saved: dict[str, str] = {}
+    for k in list(os.environ):
+        if k.startswith((
+            "PAYRAIL_AMOUNT_MAX",
+            "PAYRAIL_PROMO",
+            "PAYRAIL_PLAN_NAME",
+            "PAYRAIL_RETURN_URL_HOST",
+            "PAYRAIL_CHECKOUT_UI_MODE",
+            "PAYRAIL_CUSTOM_METHOD_ID",
+        )):
+            saved[k] = os.environ.pop(k)
+    return saved
+
+
 def test_spec_amount_max_and_promo_overrides():
     from api_python.rail_specs import GOPAY_SPEC, UPI_SPEC
 
-    assert UPI_SPEC.resolve_amount_max() == 50000
-    assert GOPAY_SPEC.resolve_amount_max() is None
-
-    os.environ["PAYRAIL_AMOUNT_MAX_UPI"] = "none"
-    os.environ["PAYRAIL_AMOUNT_MAX_GOPAY"] = "50000000"
-    os.environ["PAYRAIL_PROMO_UPI"] = "off"
-    os.environ["PAYRAIL_PLAN_NAME"] = "chatgptproplan"
+    saved = _clear_payrail_override_env()
     try:
+        assert UPI_SPEC.resolve_amount_max() == 50000
+        assert GOPAY_SPEC.resolve_amount_max() is None
+
+        os.environ["PAYRAIL_AMOUNT_MAX_UPI"] = "none"
+        os.environ["PAYRAIL_AMOUNT_MAX_GOPAY"] = "50000000"
+        os.environ["PAYRAIL_PROMO_UPI"] = "off"
+        os.environ["PAYRAIL_PLAN_NAME"] = "chatgptproplan"
         assert UPI_SPEC.resolve_amount_max() is None
         assert GOPAY_SPEC.resolve_amount_max() == 50000000
         assert UPI_SPEC.resolve_promo_campaign() is None
@@ -81,6 +97,7 @@ def test_spec_amount_max_and_promo_overrides():
     finally:
         for k in ("PAYRAIL_AMOUNT_MAX_UPI", "PAYRAIL_AMOUNT_MAX_GOPAY", "PAYRAIL_PROMO_UPI", "PAYRAIL_PLAN_NAME"):
             os.environ.pop(k, None)
+        os.environ.update(saved)
 
 
 def test_http_client_country_locales():
@@ -486,35 +503,39 @@ def test_gopay_modern_runtime_helpers_and_id_provinces():
     from api_python.identity import generate_billing_identity
     from api_python.upi_link_service import _stripe_confirm_return_url, _stripe_poll_form
 
-    ident = generate_billing_identity("ID", seed="gopay-test")
-    assert ident.state in ("DKI Jakarta", "Jawa Barat", "Jawa Timur", "DI Yogyakarta", "Sumatera Utara", "Jawa Tengah")
-    assert len(ident.postal) == 5
-
-    ret = _stripe_confirm_return_url("cs_live_123", "openai_ie", "https://checkout.stripe.com/c/pay/cs_live_123", rail_id="gopay")
-    assert ret.startswith("https://pay.openai.com/c/pay/cs_live_123")
-    assert "success_return_url=" in ret
-
-    poll = _stripe_poll_form("pk_live_x", elements_session_id="elements_session_abc", stripe_js_id="js_123", locale="id")
-    assert poll["elements_session_client[session_id]"] == "elements_session_abc"
-    assert poll["elements_session_client[stripe_js_id]"] == "js_123"
-    assert poll["elements_session_client[locale]"] == "id"
-
-    assert extract_attestation('<html>"webDeploymentAttestation":"abc123.sig456"</html>') == "abc123.sig456"
-    assert extract_gopay_redirect({"redirect": "https://app.midtrans.com/snap/v4/redirection/43046030-b1b4-4c94-98e6-213ce776b082"}).startswith("https://app.midtrans.com/snap/v4/redirection/")
-
-    os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "chk_1"
-    os.environ["PAYRAIL_STRIPE_RV_TIMESTAMP"] = "rv_1"
+    saved = _clear_payrail_override_env()
     try:
-        from unittest.mock import patch
-        with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
-            form = {}
-            apply_runtime_fingerprint(form)
-            assert form["js_checksum"] == "chk_1"
-            assert form["rv_timestamp"] == "rv_1"
-            assert form["version"]
+        ident = generate_billing_identity("ID", seed="gopay-test")
+        assert ident.state in ("DKI Jakarta", "Jawa Barat", "Jawa Timur", "DI Yogyakarta", "Sumatera Utara", "Jawa Tengah")
+        assert len(ident.postal) == 5
+
+        ret = _stripe_confirm_return_url("cs_live_123", "openai_ie", "https://checkout.stripe.com/c/pay/cs_live_123", rail_id="gopay")
+        assert ret.startswith("https://pay.openai.com/c/pay/cs_live_123")
+        assert "success_return_url=" in ret
+
+        poll = _stripe_poll_form("pk_live_x", elements_session_id="elements_session_abc", stripe_js_id="js_123", locale="id")
+        assert poll["elements_session_client[session_id]"] == "elements_session_abc"
+        assert poll["elements_session_client[stripe_js_id]"] == "js_123"
+        assert poll["elements_session_client[locale]"] == "id"
+
+        assert extract_attestation('<html>"webDeploymentAttestation":"abc123.sig456"</html>') == "abc123.sig456"
+        assert extract_gopay_redirect({"redirect": "https://app.midtrans.com/snap/v4/redirection/43046030-b1b4-4c94-98e6-213ce776b082"}).startswith("https://app.midtrans.com/snap/v4/redirection/")
+
+        os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "chk_1"
+        os.environ["PAYRAIL_STRIPE_RV_TIMESTAMP"] = "rv_1"
+        try:
+            from unittest.mock import patch
+            with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
+                form = {}
+                apply_runtime_fingerprint(form)
+                assert form["js_checksum"] == "chk_1"
+                assert form["rv_timestamp"] == "rv_1"
+                assert form["version"]
+        finally:
+            os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
+            os.environ.pop("PAYRAIL_STRIPE_RV_TIMESTAMP", None)
     finally:
-        os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
-        os.environ.pop("PAYRAIL_STRIPE_RV_TIMESTAMP", None)
+        os.environ.update(saved)
 
 
 def test_universal_custom_spec_overrides_and_no_hardcode():
@@ -528,73 +549,77 @@ def test_universal_custom_spec_overrides_and_no_hardcode():
         proxy_for_region,
     )
 
-    # 1. Arbitrary custom rail (e.g. KR/KRW/kakao_pay) without touching code
-    kr = build_custom_spec(
-        country="KR",
-        currency="KRW",
-        payment_method_type="kakao_pay",
-        options={
-            "promo_campaign_id": "plus-1-month-free",
-            "promotion_region": "JP",
-            "amount_max": 0,
-            "return_url_host": "pay.openai.com",
-            "custom_method_id": "cpmt_kakao_custom",
-            "checkout_ui_mode": "hosted",
-        },
-    )
-    assert kr.country == "KR" and kr.currency == "KRW" and kr.payment_method_type == "kakao_pay"
-    assert kr.resolve_promo_campaign() == "plus-1-month-free"
-    assert kr.resolve_promotion_region() == "JP"
-    assert kr.resolve_amount_max() == 0
-    assert kr.resolve_return_url_host() == "pay.openai.com"
-    assert kr.resolve_custom_method_id() == "cpmt_kakao_custom"
-    body = kr.checkout_body(plan_name="chatgptgoplan")
-    assert body["plan_name"] == "chatgptgoplan"
-    assert body["checkout_ui_mode"] == "hosted"
-    assert body["billing_details"] == {"country": "KR", "currency": "KRW"}
-
-    # 2. Per-request overrides on built-in rail must NOT mutate global spec
-    custom_gp = GOPAY_SPEC.with_overrides({"promo_campaign_id": "go-1-month-free", "return_url_host": "off"})
-    assert GOPAY_SPEC.resolve_promo_campaign() is None
-    assert custom_gp.resolve_promo_campaign() == "go-1-month-free"
-    assert custom_gp.resolve_return_url_host() == ""
-    assert _stripe_confirm_return_url("cs_1", "openai_ie", "https://checkout.stripe.com/c/pay/cs_1", return_url_host="pay.openai.com").startswith("https://pay.openai.com/")
-
-    # 3. Billing identity works for arbitrary unlisted ISO countries + per-request overrides
-    kr_bill = env_billing_identity("KR", "CUSTOM_BILLING_", overrides={"name": "Minsoo Kim", "city": "Seoul", "postal": "04524"})
-    assert kr_bill.country == "KR" and kr_bill.name == "Minsoo Kim" and kr_bill.city == "Seoul" and kr_bill.postal == "04524"
-
-    # 4. Universal proxy SID & region templates ($RAND, {country}, session-xxx, country-XX)
-    assert "$RAND" not in _proxy_with_fresh_sid("http://B_87916_ID___30_$RAND:p@gate3.ipweb.cc:7778")
-    assert "session-old1" not in _proxy_with_fresh_sid("http://u-session-old1:p@gw.example.com:8000")
-    assert proxy_for_region("http://u-$COUNTRY-{cc}:p@gw:80", "KR") == "http://u-KR-kr:p@gw:80"
-    assert proxy_for_region("http://u-country-IN:p@gw:80", "ID") == "http://u-country-ID:p@gw:80"
-
-    # 5. Pool config precedence: per-request options > per-rail env > global env
-    os.environ["PAYRAIL_APPROVE_POOL_KEEP"] = "5"
-    os.environ["PAYRAIL_APPROVE_POOL_MAX"] = "100"
-    os.environ["PAYRAIL_APPROVE_POOL_KEEP_GOPAY"] = "12"
+    saved = _clear_payrail_override_env()
     try:
-        assert _resolve_pool_config(GOPAY_SPEC) == (12, 100)
-        assert _resolve_pool_config(GOPAY_SPEC, {"pool_keep": 25, "pool_max": 300}) == (25, 300)
-    finally:
-        for k in ("PAYRAIL_APPROVE_POOL_KEEP", "PAYRAIL_APPROVE_POOL_MAX", "PAYRAIL_APPROVE_POOL_KEEP_GOPAY"):
-            os.environ.pop(k, None)
+        # 1. Arbitrary custom rail (e.g. KR/KRW/kakao_pay) without touching code
+        kr = build_custom_spec(
+            country="KR",
+            currency="KRW",
+            payment_method_type="kakao_pay",
+            options={
+                "promo_campaign_id": "plus-1-month-free",
+                "promotion_region": "JP",
+                "amount_max": 0,
+                "return_url_host": "pay.openai.com",
+                "custom_method_id": "cpmt_kakao_custom",
+                "checkout_ui_mode": "hosted",
+            },
+        )
+        assert kr.country == "KR" and kr.currency == "KRW" and kr.payment_method_type == "kakao_pay"
+        assert kr.resolve_promo_campaign() == "plus-1-month-free"
+        assert kr.resolve_promotion_region() == "JP"
+        assert kr.resolve_amount_max() == 0
+        assert kr.resolve_return_url_host() == "pay.openai.com"
+        assert kr.resolve_custom_method_id() == "cpmt_kakao_custom"
+        body = kr.checkout_body(plan_name="chatgptgoplan")
+        assert body["plan_name"] == "chatgptgoplan"
+        assert body["checkout_ui_mode"] == "hosted"
+        assert body["billing_details"] == {"country": "KR", "currency": "KRW"}
 
-    # 6. Per-request fingerprint + attestation overrides beat env
-    os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "env_chk"
-    os.environ["PAYRAIL_ATTESTATION"] = "env.att"
-    try:
-        from unittest.mock import patch
-        with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
-            form = {}
-            apply_runtime_fingerprint(form, rail_id="gopay", overrides={"stripe_js_checksum": "req_chk"})
-            assert form["js_checksum"] == "req_chk"
-            assert attestation_from_env("gopay", override="req.att") == "req.att"
-            assert attestation_from_env("gopay") == "env.att"
+        # 2. Per-request overrides on built-in rail must NOT mutate global spec
+        custom_gp = GOPAY_SPEC.with_overrides({"promo_campaign_id": "go-1-month-free", "return_url_host": "off"})
+        assert GOPAY_SPEC.resolve_promo_campaign() is None
+        assert custom_gp.resolve_promo_campaign() == "go-1-month-free"
+        assert custom_gp.resolve_return_url_host() == ""
+        assert _stripe_confirm_return_url("cs_1", "openai_ie", "https://checkout.stripe.com/c/pay/cs_1", return_url_host="pay.openai.com").startswith("https://pay.openai.com/")
+
+        # 3. Billing identity works for arbitrary unlisted ISO countries + per-request overrides
+        kr_bill = env_billing_identity("KR", "CUSTOM_BILLING_", overrides={"name": "Minsoo Kim", "city": "Seoul", "postal": "04524"})
+        assert kr_bill.country == "KR" and kr_bill.name == "Minsoo Kim" and kr_bill.city == "Seoul" and kr_bill.postal == "04524"
+
+        # 4. Universal proxy SID & region templates ($RAND, {country}, session-xxx, country-XX)
+        assert "$RAND" not in _proxy_with_fresh_sid("http://B_87916_ID___30_$RAND:p@gate3.ipweb.cc:7778")
+        assert "session-old1" not in _proxy_with_fresh_sid("http://u-session-old1:p@gw.example.com:8000")
+        assert proxy_for_region("http://u-$COUNTRY-{cc}:p@gw:80", "KR") == "http://u-KR-kr:p@gw:80"
+        assert proxy_for_region("http://u-country-IN:p@gw:80", "ID") == "http://u-country-ID:p@gw:80"
+
+        # 5. Pool config precedence: per-request options > per-rail env > global env
+        os.environ["PAYRAIL_APPROVE_POOL_KEEP"] = "5"
+        os.environ["PAYRAIL_APPROVE_POOL_MAX"] = "100"
+        os.environ["PAYRAIL_APPROVE_POOL_KEEP_GOPAY"] = "12"
+        try:
+            assert _resolve_pool_config(GOPAY_SPEC) == (12, 100)
+            assert _resolve_pool_config(GOPAY_SPEC, {"pool_keep": 25, "pool_max": 300}) == (25, 300)
+        finally:
+            for k in ("PAYRAIL_APPROVE_POOL_KEEP", "PAYRAIL_APPROVE_POOL_MAX", "PAYRAIL_APPROVE_POOL_KEEP_GOPAY"):
+                os.environ.pop(k, None)
+
+        # 6. Per-request fingerprint + attestation overrides beat env
+        os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "env_chk"
+        os.environ["PAYRAIL_ATTESTATION"] = "env.att"
+        try:
+            from unittest.mock import patch
+            with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
+                form = {}
+                apply_runtime_fingerprint(form, rail_id="gopay", overrides={"stripe_js_checksum": "req_chk"})
+                assert form["js_checksum"] == "req_chk"
+                assert attestation_from_env("gopay", override="req.att") == "req.att"
+                assert attestation_from_env("gopay") == "env.att"
+        finally:
+            os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
+            os.environ.pop("PAYRAIL_ATTESTATION", None)
     finally:
-        os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
-        os.environ.pop("PAYRAIL_ATTESTATION", None)
+        os.environ.update(saved)
 
 
 def _mock_urlopen_response(body: bytes):
@@ -632,7 +657,7 @@ def test_sentinel_sdk_version_discovery_and_cache():
         # Offline fallback on network error
         sentinel_quickjs._CACHED_SENTINEL_VERSION = None
         with patch("sentinel_quickjs.urllib.request.urlopen", side_effect=OSError("no network")):
-            assert sentinel_quickjs.discover_sentinel_version() == "20260810913b"
+            assert sentinel_quickjs.discover_sentinel_version() == sentinel_quickjs.DEFAULT_SENTINEL_VERSION
     finally:
         sentinel_quickjs._CACHED_SENTINEL_VERSION = None
         if prev_env is not None:
@@ -812,10 +837,10 @@ def test_stripe_runtime_version_discovery_and_fingerprint():
         # Offline fallback on network failure
         gopay_runtime._CACHED_STRIPE_RUNTIME_VERSION = None
         with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
-            assert gopay_runtime.discover_stripe_runtime_version() == "01fea00c60"
+            assert gopay_runtime.discover_stripe_runtime_version() == gopay_runtime._DEFAULT_STRIPE_RUNTIME_VERSION
             form_fallback: dict[str, str] = {}
             gopay_runtime.apply_runtime_fingerprint(form_fallback)
-            assert form_fallback["version"] == "01fea00c60"
+            assert form_fallback["version"] == gopay_runtime._DEFAULT_STRIPE_RUNTIME_VERSION
     finally:
         gopay_runtime._CACHED_STRIPE_RUNTIME_VERSION = None
         if prev_env is not None:

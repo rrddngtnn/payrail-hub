@@ -312,11 +312,20 @@ def extract_intent_client_secret(payload: Any) -> str:
     return ""
 
 
-def build_intent_url(kind: str, intent_id: str, pk: str, client_secret: str = "") -> str:
+def build_intent_url(
+    kind: str,
+    intent_id: str,
+    pk: str,
+    client_secret: str = "",
+    *,
+    payload: Any = None,
+) -> str:
     """Build the Stripe API intent lookup URL for PaymentIntent or SetupIntent."""
     iid = str(intent_id or "").strip()
     key = str(pk or "").strip()
     secret = str(client_secret or "").strip()
+    if not secret and payload is not None:
+        secret = extract_intent_client_secret(payload)
     norm_kind = str(kind or "").strip().lower()
 
     if not iid:
@@ -368,19 +377,26 @@ def _extract_from_next_action(next_action: dict[str, Any]) -> str:
         if _is_usable_redirect(url):
             return url
 
-    upi_action = next_action.get("upi_handle_redirect_or_display_qr_code")
-    if isinstance(upi_action, dict):
-        hosted = _clean_url_candidate(str(upi_action.get("hosted_instructions_url") or ""))
-        if _is_usable_redirect(hosted):
-            return hosted
-        qr_code = upi_action.get("qr_code")
-        if isinstance(qr_code, dict):
-            qr_data = _clean_url_candidate(str(qr_code.get("data") or ""))
-            if _is_usable_redirect(qr_data):
-                return qr_data
+    for upi_key in ("upi_handle_redirect_or_display_qr_code", "display_upi_qr_code"):
+        upi_action = next_action.get(upi_key)
+        if isinstance(upi_action, dict):
+            hosted = _clean_url_candidate(str(upi_action.get("hosted_instructions_url") or ""))
+            if _is_usable_redirect(hosted):
+                return hosted
+            qr_code = upi_action.get("qr_code")
+            if isinstance(qr_code, dict):
+                for qfield in ("data", "image_url_png", "image_url_svg"):
+                    qr_val = _clean_url_candidate(str(qr_code.get(qfield) or ""))
+                    if _is_usable_redirect(qr_val):
+                        return qr_val
 
     for key, sub in next_action.items():
-        if key in _SKIP_URL_KEYS or key in ("type", "redirect_to_url", "upi_handle_redirect_or_display_qr_code"):
+        if key in _SKIP_URL_KEYS or key in (
+            "type",
+            "redirect_to_url",
+            "upi_handle_redirect_or_display_qr_code",
+            "display_upi_qr_code",
+        ):
             continue
         if isinstance(sub, dict):
             for field in (

@@ -22,25 +22,93 @@ from api_python.rails import (  # noqa: E402
 )
 
 
+def _clear_rail_spec_env() -> dict[str, str]:
+    saved: dict[str, str] = {}
+    for k in list(os.environ):
+        if k.startswith((
+            "PAYRAIL_PROMO",
+            "PAYRAIL_CHECKOUT_UI_MODE",
+            "PAYRAIL_PLAN_NAME",
+            "PAYRAIL_RETURN_URL_HOST",
+            "PAYRAIL_AMOUNT_MAX",
+        )):
+            saved[k] = os.environ.pop(k)
+    return saved
+
+
+def _restore_env(saved: dict[str, str]) -> None:
+    os.environ.update(saved)
+
+
 def test_upi_spec_checkout_body():
-    body = UPI_SPEC.checkout_body()
-    assert body["billing_details"] == {"country": "IN", "currency": "INR"}
-    assert body["promo_campaign"]["promo_campaign_id"] == "plus-1-month-free"
-    assert body["checkout_ui_mode"] == "custom"
+    saved = _clear_rail_spec_env()
+    try:
+        body = UPI_SPEC.checkout_body()
+        assert body["billing_details"] == {"country": "IN", "currency": "INR"}
+        assert body["promo_campaign"]["promo_campaign_id"] == UPI_SPEC.promo_campaign_id
+        assert body["checkout_ui_mode"] == UPI_SPEC.checkout_ui_mode
+    finally:
+        _restore_env(saved)
 
 
 def test_ideal_spec_checkout_body_no_promo():
-    body = IDEAL_SPEC.checkout_body()
-    assert body["billing_details"] == {"country": "NL", "currency": "EUR"}
-    assert "promo_campaign" not in body  # promo_campaign_id=None → key omitted
+    saved = _clear_rail_spec_env()
+    try:
+        body = IDEAL_SPEC.checkout_body()
+        assert body["billing_details"] == {"country": "NL", "currency": "EUR"}
+        assert "promo_campaign" not in body  # promo_campaign_id=None → key omitted
+    finally:
+        _restore_env(saved)
 
 
 def test_new_rails_checkout_bodies():
-    for spec, cc, cur in ((PIX_SPEC, "BR", "BRL"), (GOPAY_SPEC, "ID", "IDR"), (MOMO_SPEC, "VN", "VND")):
-        body = spec.checkout_body()
-        assert body["billing_details"] == {"country": cc, "currency": cur}
-        assert "promo_campaign" not in body
-        assert spec.promotion_region is None
+    saved = _clear_rail_spec_env()
+    try:
+        for spec, cc, cur in ((PIX_SPEC, "BR", "BRL"), (GOPAY_SPEC, "ID", "IDR"), (MOMO_SPEC, "VN", "VND")):
+            body = spec.checkout_body()
+            assert body["billing_details"] == {"country": cc, "currency": cur}
+            assert "promo_campaign" not in body
+            assert spec.promotion_region is None
+    finally:
+        _restore_env(saved)
+
+
+def test_rail_spec_defaults_return_url_host_explicit_and_plan_name():
+    from api_python.rail_specs import RailSpec
+
+    saved = _clear_rail_spec_env()
+    try:
+        # Dataclass defaults for promo_campaign_id / promotion_region are None
+        bare = RailSpec(
+            rail_id="demo",
+            country="US",
+            currency="USD",
+            payment_method_type="card",
+            browser_locale="en-US",
+            timezone="UTC",
+            billing_env_prefix="DEMO_BILLING_",
+        )
+        assert bare.promo_campaign_id is None
+        assert bare.promotion_region is None
+        assert UPI_SPEC.promo_campaign_id == "plus-1-month-free"
+        assert UPI_SPEC.promotion_region == "VN"
+
+        # Explicit return_url_host="off" stays off even when env var is set
+        os.environ["PAYRAIL_RETURN_URL_HOST"] = "pay.openai.com"
+        os.environ["PAYRAIL_RETURN_URL_HOST_GOPAY"] = "pay.openai.com"
+        off_gp = GOPAY_SPEC.with_overrides({"return_url_host": "off"})
+        assert off_gp._return_url_host_explicit is True
+        assert off_gp.resolve_return_url_host() == ""
+
+        # Per-rail PAYRAIL_PLAN_NAME_<RAIL> beats global PAYRAIL_PLAN_NAME
+        os.environ["PAYRAIL_PLAN_NAME"] = "chatgptproplan"
+        os.environ["PAYRAIL_PLAN_NAME_GOPAY"] = "chatgptgoplan"
+        assert GOPAY_SPEC.checkout_body()["plan_name"] == "chatgptgoplan"
+        assert PIX_SPEC.checkout_body()["plan_name"] == "chatgptproplan"
+    finally:
+        for k in ("PAYRAIL_RETURN_URL_HOST", "PAYRAIL_RETURN_URL_HOST_GOPAY", "PAYRAIL_PLAN_NAME", "PAYRAIL_PLAN_NAME_GOPAY"):
+            os.environ.pop(k, None)
+        _restore_env(saved)
 
 
 def test_new_rails_url_matchers():
