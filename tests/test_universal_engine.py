@@ -505,11 +505,13 @@ def test_gopay_modern_runtime_helpers_and_id_provinces():
     os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "chk_1"
     os.environ["PAYRAIL_STRIPE_RV_TIMESTAMP"] = "rv_1"
     try:
-        form = {}
-        apply_runtime_fingerprint(form)
-        assert form["js_checksum"] == "chk_1"
-        assert form["rv_timestamp"] == "rv_1"
-        assert form["version"]
+        from unittest.mock import patch
+        with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
+            form = {}
+            apply_runtime_fingerprint(form)
+            assert form["js_checksum"] == "chk_1"
+            assert form["rv_timestamp"] == "rv_1"
+            assert form["version"]
     finally:
         os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
         os.environ.pop("PAYRAIL_STRIPE_RV_TIMESTAMP", None)
@@ -583,14 +585,300 @@ def test_universal_custom_spec_overrides_and_no_hardcode():
     os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "env_chk"
     os.environ["PAYRAIL_ATTESTATION"] = "env.att"
     try:
-        form = {}
-        apply_runtime_fingerprint(form, rail_id="gopay", overrides={"stripe_js_checksum": "req_chk"})
-        assert form["js_checksum"] == "req_chk"
-        assert attestation_from_env("gopay", override="req.att") == "req.att"
-        assert attestation_from_env("gopay") == "env.att"
+        from unittest.mock import patch
+        with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
+            form = {}
+            apply_runtime_fingerprint(form, rail_id="gopay", overrides={"stripe_js_checksum": "req_chk"})
+            assert form["js_checksum"] == "req_chk"
+            assert attestation_from_env("gopay", override="req.att") == "req.att"
+            assert attestation_from_env("gopay") == "env.att"
     finally:
         os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
         os.environ.pop("PAYRAIL_ATTESTATION", None)
+
+
+def _mock_urlopen_response(body: bytes):
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _n=-1):
+            return body
+
+    return _Resp()
+
+
+def test_sentinel_sdk_version_discovery_and_cache():
+    from unittest.mock import patch
+    import sentinel_quickjs
+
+    prev_env = os.environ.pop("PAYRAIL_SENTINEL_VERSION", None)
+    sentinel_quickjs._CACHED_SENTINEL_VERSION = None
+    try:
+        html = b'<script src="https://sentinel.openai.com/sentinel/20260999abcd/sdk.js"></script>'
+        with patch("sentinel_quickjs.urllib.request.urlopen", return_value=_mock_urlopen_response(html)) as m_open:
+            assert sentinel_quickjs.discover_sentinel_version() == "20260999abcd"
+            assert sentinel_quickjs.discover_sentinel_version() == "20260999abcd"
+            assert m_open.call_count == 1
+
+        # Env override takes precedence over cache
+        os.environ["PAYRAIL_SENTINEL_VERSION"] = "20261111ffff"
+        assert sentinel_quickjs.discover_sentinel_version() == "20261111ffff"
+        os.environ.pop("PAYRAIL_SENTINEL_VERSION", None)
+
+        # Offline fallback on network error
+        sentinel_quickjs._CACHED_SENTINEL_VERSION = None
+        with patch("sentinel_quickjs.urllib.request.urlopen", side_effect=OSError("no network")):
+            assert sentinel_quickjs.discover_sentinel_version() == "20260810913b"
+    finally:
+        sentinel_quickjs._CACHED_SENTINEL_VERSION = None
+        if prev_env is not None:
+            os.environ["PAYRAIL_SENTINEL_VERSION"] = prev_env
+
+
+def test_sentinel_regex_patch_discovery_new_and_legacy_sdk():
+    import json
+    import subprocess
+    from pathlib import Path
+    import sentinel_quickjs
+
+    script_path = Path(sentinel_quickjs._quickjs_script_path())
+    assert script_path.exists()
+
+    # Synthetic 20260810913b-like SDK with minified identifiers E/O/je/Rn/qt/Mt/D
+    synthetic_new_sdk = (
+        "var SentinelSDK=function(t){"
+        "var m=new Map;"
+        "function O(){this.cachedProof=null;this.inited=false;}"
+        "O.prototype.getRequirementsToken=async function(){return 'req_p:'+globalThis.location.origin+':'+globalThis.document.referrer;};"
+        "O.prototype.getEnforcementToken=async function(c){return 'enf_p:'+(c&&c.token||'');};"
+        "var E=new O;"
+        "function D(p,r){E.bound={p:p,r:r};return p;}"
+        "async function Rn(c,dx){return 'turnstile:'+dx+':'+(E.bound&&E.bound.r||'');}"
+        "async function qt(snap){return 'so_snap:'+snap;}"
+        "function Mt(){return 'collected';}"
+        "async function helper(c,r){var a=c.dx?await Rn(c,c.dx):null;D(E.cachedProof);if(!r.snapshot_dx)return null;try{return await qt(r.snapshot_dx)}catch(e){return null}}"
+        "function startCollector(){globalThis.sessionObserverCollectorActive=!0,void Mt();}"
+        "async function init(flow){E.inited=true;E.cachedProof={flow:flow,snapshot_dx:'sdx_1'};return E.cachedProof;}"
+        "async function soTok(flow){if(!E.inited||!E.cachedProof)return null;return await qt(E.cachedProof.snapshot_dx)+':'+flow+':'+globalThis.document.URL;}"
+        "async function je(flow){return 'tok:'+flow;}"
+        "return t.init=init,t.sessionObserverToken=soTok,t.token=je,t}({});"
+    )
+
+    # Synthetic legacy SDK with P/_/ye/_n/D and no snapshot/collector functions
+    synthetic_old_sdk = (
+        "var SentinelSDK=function(t){"
+        "function _(){}"
+        "_.prototype.getRequirementsToken=async function(){return 'legacy_req_p';};"
+        "_.prototype.getEnforcementToken=async function(){return 'legacy_enf_p';};"
+        "var P=new _;"
+        "function D(x,y){P.b=y;}"
+        "async function _n(c,dx){return 'legacy_t:'+dx;}"
+        "async function runTurn(c){D(P.cachedProof);return c.dx?await _n(c,c.dx):null;}"
+        "async function ye(flow){return 'legacy_tok:'+flow;}"
+        "return t.token=ye,t}({});"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        new_sdk_file = Path(tmp) / "sdk_new.js"
+        old_sdk_file = Path(tmp) / "sdk_old.js"
+        new_sdk_file.write_text(synthetic_new_sdk, encoding="utf-8")
+        old_sdk_file.write_text(synthetic_old_sdk, encoding="utf-8")
+
+        # 1. Inspect discovered symbols via Node
+        inspect_code = (
+            "const fs=require('fs');"
+            "globalThis.__skip_autorun=true;"
+            "eval(fs.readFileSync(process.argv[1],'utf8'));"
+            "const newSrc=fs.readFileSync(process.argv[2],'utf8');"
+            "const oldSrc=fs.readFileSync(process.argv[3],'utf8');"
+            "const newPatch=globalThis.__patchSdkSource(newSrc);"
+            "const oldPatch=globalThis.__patchSdkSource(oldSrc);"
+            "process.stdout.write(JSON.stringify({newSyms:newPatch.symbols,oldSyms:oldPatch.symbols,newPatched:newPatch.source,oldPatched:oldPatch.source}));"
+        )
+        proc = subprocess.run(
+            [sentinel_quickjs._resolve_node_binary(), "-e", inspect_code, str(script_path), str(new_sdk_file), str(old_sdk_file)],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        info = json.loads(proc.stdout)
+        assert info["newSyms"] == {"turnstile": "Rn", "soSnap": "qt", "soCollect": "Mt", "bindProof": "D"}
+        assert info["oldSyms"] == {"turnstile": "_n", "soSnap": None, "soCollect": None, "bindProof": "D"}
+        assert "t.__debug_n=Rn,t.__debug_soSnap=qt,t.__debug_soCollect=Mt,t.__debug_bindProof=D" in info["newPatched"]
+        assert "__debug_soSnap" not in info["oldPatched"]
+        assert "__debug_soCollect" not in info["oldPatched"]
+
+        # 2. Execute requirements, solve, and observer end-to-end on new SDK
+        req_out = sentinel_quickjs._run_quickjs_action(
+            action="requirements",
+            sdk_file=new_sdk_file,
+            quickjs_script=script_path,
+            payload={"device_id": "dev-1", "page_url": "https://chatgpt.com/checkout/test"},
+            timeout_ms=10000,
+        )
+        assert req_out["request_p"] == "req_p:https://chatgpt.com:https://chatgpt.com/checkout/test"
+
+        # Default page_url should be https://chatgpt.com/
+        req_default = sentinel_quickjs._run_quickjs_action(
+            action="requirements",
+            sdk_file=new_sdk_file,
+            quickjs_script=script_path,
+            payload={"device_id": "dev-1"},
+            timeout_ms=10000,
+        )
+        assert req_default["request_p"] == "req_p:https://chatgpt.com:https://chatgpt.com/"
+
+        solve_out = sentinel_quickjs._run_quickjs_action(
+            action="solve",
+            sdk_file=new_sdk_file,
+            quickjs_script=script_path,
+            payload={
+                "device_id": "dev-1",
+                "request_p": "rp_123",
+                "challenge": {"token": "c_tok", "turnstile": {"dx": "dx_val"}},
+            },
+            timeout_ms=10000,
+        )
+        assert solve_out["final_p"] == "enf_p:c_tok"
+        assert solve_out["t"] == "turnstile:dx_val:rp_123"
+
+        # Observer action must call init(flow) before sessionObserverToken(flow)
+        obs_out = sentinel_quickjs._run_quickjs_action(
+            action="observer",
+            sdk_file=new_sdk_file,
+            quickjs_script=script_path,
+            payload={"device_id": "dev-1", "flow": "checkout_session_approval", "page_url": "https://chatgpt.com/pay"},
+            timeout_ms=10000,
+        )
+        assert obs_out["so_token"] == "so_snap:sdx_1:checkout_session_approval:https://chatgpt.com/pay"
+
+        # 3. Legacy SDK backwards compatibility
+        legacy_req = sentinel_quickjs._run_quickjs_action(
+            action="requirements",
+            sdk_file=old_sdk_file,
+            quickjs_script=script_path,
+            payload={"device_id": "dev-legacy"},
+            timeout_ms=10000,
+        )
+        assert legacy_req["request_p"] == "legacy_req_p"
+
+        legacy_solve = sentinel_quickjs._run_quickjs_action(
+            action="solve",
+            sdk_file=old_sdk_file,
+            quickjs_script=script_path,
+            payload={"device_id": "dev-legacy", "request_p": "lrp", "challenge": {"turnstile": {"dx": "ldx"}}},
+            timeout_ms=10000,
+        )
+        assert legacy_solve["final_p"] == "legacy_enf_p"
+        assert legacy_solve["t"] == "legacy_t:ldx"
+
+
+def test_stripe_runtime_version_discovery_and_fingerprint():
+    from unittest.mock import patch
+    from api_python import gopay_runtime
+
+    prev_env = os.environ.pop("PAYRAIL_STRIPE_RUNTIME_VERSION", None)
+    gopay_runtime._CACHED_STRIPE_RUNTIME_VERSION = None
+    try:
+        js_body = b'/*STRIPE_JS_BUILD_SALT deadbeef01*/"12ab34cd56";console.log(1);'
+        with patch("api_python.gopay_runtime.urllib.request.urlopen", return_value=_mock_urlopen_response(js_body)) as m_open:
+            assert gopay_runtime.discover_stripe_runtime_version() == "12ab34cd56"
+            assert gopay_runtime.discover_stripe_runtime_version() == "12ab34cd56"
+            assert m_open.call_count == 1
+
+            form: dict[str, str] = {}
+            gopay_runtime.apply_runtime_fingerprint(form)
+            assert form["version"] == "12ab34cd56"
+
+            # User-supplied version and explicit override take precedence
+            form_existing = {"version": "user_ver_1"}
+            gopay_runtime.apply_runtime_fingerprint(form_existing)
+            assert form_existing["version"] == "user_ver_1"
+
+            form_override: dict[str, str] = {}
+            gopay_runtime.apply_runtime_fingerprint(form_override, overrides={"stripe_runtime_version": "ov_ver_2"})
+            assert form_override["version"] == "ov_ver_2"
+
+        # Env override takes precedence over cache
+        os.environ["PAYRAIL_STRIPE_RUNTIME_VERSION"] = "env_ver_3"
+        assert gopay_runtime.discover_stripe_runtime_version() == "env_ver_3"
+        os.environ.pop("PAYRAIL_STRIPE_RUNTIME_VERSION", None)
+
+        # Offline fallback on network failure
+        gopay_runtime._CACHED_STRIPE_RUNTIME_VERSION = None
+        with patch("api_python.gopay_runtime.urllib.request.urlopen", side_effect=OSError("offline")):
+            assert gopay_runtime.discover_stripe_runtime_version() == "01fea00c60"
+            form_fallback: dict[str, str] = {}
+            gopay_runtime.apply_runtime_fingerprint(form_fallback)
+            assert form_fallback["version"] == "01fea00c60"
+    finally:
+        gopay_runtime._CACHED_STRIPE_RUNTIME_VERSION = None
+        if prev_env is not None:
+            os.environ["PAYRAIL_STRIPE_RUNTIME_VERSION"] = prev_env
+
+
+def test_sentinel_proxy_fetch_helper_and_kwargs_forwarding():
+    import subprocess
+    from pathlib import Path
+    from unittest.mock import patch
+    import sentinel_quickjs
+
+    # 1. Verify proxyFetch helper is present and wrapper JS parses cleanly in Node
+    wrapper = sentinel_quickjs._WRAPPER_JS
+    assert "function proxyFetch(" in wrapper
+    assert "method: 'CONNECT'" in wrapper
+    assert "Proxy-Authorization" in wrapper
+    assert "delete payload.proxy;" in wrapper
+
+    with tempfile.TemporaryDirectory() as tmp:
+        wrapper_file = Path(tmp) / "wrapper.js"
+        wrapper_file.write_text(wrapper, encoding="utf-8")
+        proc = subprocess.run(
+            [sentinel_quickjs._resolve_node_binary(), "--check", str(wrapper_file)],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        assert proc.returncode == 0, f"wrapper JS syntax error: {proc.stderr}"
+
+    # 2. Verify get_sentinel_so_token_via_quickjs forwards page_url and proxy (explicit & from session.proxies)
+    captured: list[dict] = []
+
+    class _FakeSession:
+        proxies = {"https": "http://sess_u:sess_p@proxy.local:8080"}
+
+    def _fake_run(*, action, sdk_file, quickjs_script, payload, timeout_ms):
+        captured.append({"action": action, "payload": dict(payload)})
+        return {"so_token": "so_tok_1"}
+
+    with patch("sentinel_quickjs.discover_sentinel_version", return_value="20260810913b"), \
+         patch("sentinel_quickjs._ensure_sdk_file", return_value=Path("/tmp/fake_sdk.js")), \
+         patch("sentinel_quickjs._run_quickjs_action", side_effect=_fake_run):
+        res1 = sentinel_quickjs.get_sentinel_so_token_via_quickjs(
+            _FakeSession(),
+            "did-1",
+            flow="checkout_session_approval",
+            page_url="https://chatgpt.com/checkout",
+        )
+        assert res1 == '{"so":"so_tok_1"}'
+        assert captured[-1]["action"] == "observer"
+        assert captured[-1]["payload"]["page_url"] == "https://chatgpt.com/checkout"
+        assert captured[-1]["payload"]["proxy"] == "http://sess_u:sess_p@proxy.local:8080"
+
+        res2 = sentinel_quickjs.get_sentinel_so_token_via_quickjs(
+            _FakeSession(),
+            "did-2",
+            flow="checkout_session_approval",
+            proxy="http://explicit:pw@other.local:9090",
+        )
+        assert res2 == '{"so":"so_tok_1"}'
+        assert captured[-1]["payload"]["page_url"] == "https://chatgpt.com/"
+        assert captured[-1]["payload"]["proxy"] == "http://explicit:pw@other.local:9090"
 
 
 if __name__ == "__main__":

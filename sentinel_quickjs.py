@@ -31,8 +31,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -40,9 +42,60 @@ from typing import Any, Callable, Optional
 logger = logging.getLogger(__name__)
 
 
-SENTINEL_VERSION = os.environ.get("PAYRAIL_SENTINEL_VERSION") or "20260219f9f6"
+DEFAULT_SENTINEL_VERSION = "20260810913b"
+SENTINEL_FRAME_URL = "https://sentinel.openai.com/backend-api/sentinel/frame.html"
+_SENTINEL_VERSION_RE = re.compile(r"/sentinel/([0-9a-f]{8,20})/sdk\.js")
+_CACHED_SENTINEL_VERSION: Optional[str] = None
+
+SENTINEL_VERSION = (os.environ.get("PAYRAIL_SENTINEL_VERSION") or "").strip() or DEFAULT_SENTINEL_VERSION
 SENTINEL_SDK_URL = f"https://sentinel.openai.com/sentinel/{SENTINEL_VERSION}/sdk.js"
 SENTINEL_REQ_URL = "https://sentinel.openai.com/backend-api/sentinel/req"
+
+
+def discover_sentinel_version(*, force_refresh: bool = False, timeout: float = 5.0) -> str:
+    """Auto-discover live Sentinel SDK version from frame.html with per-process cache.
+
+    Respects PAYRAIL_SENTINEL_VERSION env override. Falls back to DEFAULT_SENTINEL_VERSION
+    on any network or parse failure (offline-safe).
+    """
+    global _CACHED_SENTINEL_VERSION
+    env_ver = (os.environ.get("PAYRAIL_SENTINEL_VERSION") or "").strip()
+    if env_ver:
+        return env_ver
+    if _CACHED_SENTINEL_VERSION and not force_refresh:
+        return _CACHED_SENTINEL_VERSION
+    try:
+        req = urllib.request.Request(
+            SENTINEL_FRAME_URL,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "text/html,*/*;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(256 * 1024)
+        html = raw.decode("utf-8", errors="ignore")
+        match = _SENTINEL_VERSION_RE.search(html)
+        if match:
+            _CACHED_SENTINEL_VERSION = match.group(1)
+            return _CACHED_SENTINEL_VERSION
+    except Exception as exc:
+        logger.debug("Sentinel version discovery failed, falling back to %s: %s", DEFAULT_SENTINEL_VERSION, exc)
+    _CACHED_SENTINEL_VERSION = DEFAULT_SENTINEL_VERSION
+    return _CACHED_SENTINEL_VERSION
+
+
+def _extract_session_proxy(session: Any, proxy: str = "") -> str:
+    explicit = str(proxy or "").strip()
+    if explicit:
+        return explicit
+    proxies = getattr(session, "proxies", None)
+    if isinstance(proxies, dict):
+        for key in ("https", "http", "all"):
+            val = str(proxies.get(key) or "").strip()
+            if val:
+                return val
+    return ""
 
 
 def _resolve_node_binary() -> str:
@@ -57,20 +110,22 @@ def _quickjs_script_path() -> Path:
     return Path(__file__).resolve().parent / "openai_sentinel_quickjs.js"
 
 
-def _ensure_sdk_file(session: Any, timeout_ms: int) -> Path:
+def _ensure_sdk_file(session: Any, timeout_ms: int, *, version: Optional[str] = None) -> Path:
     """Download OpenAI's actual sdk.js to /tmp cache (one-shot per version)."""
-    cache_dir = Path(tempfile.gettempdir()) / "openai-sentinel-demo" / SENTINEL_VERSION
+    ver = (version or discover_sentinel_version()).strip() or DEFAULT_SENTINEL_VERSION
+    sdk_url = f"https://sentinel.openai.com/sentinel/{ver}/sdk.js"
+    cache_dir = Path(tempfile.gettempdir()) / "openai-sentinel-demo" / ver
     cache_dir.mkdir(parents=True, exist_ok=True)
     sdk_file = cache_dir / "sdk.js"
     if sdk_file.exists() and sdk_file.stat().st_size > 0:
         return sdk_file
 
     resp = session.get(
-        SENTINEL_SDK_URL,
+        sdk_url,
         headers={
             "accept": "*/*",
             "accept-language": "en-US,en;q=0.9",
-            "referer": "https://auth.openai.com/",
+            "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={ver}",
             "sec-fetch-dest": "script",
             "sec-fetch-mode": "no-cors",
             "sec-fetch-site": "same-site",
@@ -88,9 +143,216 @@ def _ensure_sdk_file(session: Any, timeout_ms: int) -> Path:
 
 _WRAPPER_JS = """
 const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const tls = require('tls');
+const zlib = require('zlib');
 const timeoutMs = Number(process.env.OPENAI_SENTINEL_VM_TIMEOUT_MS || '10000');
 const sdkFile = process.env.OPENAI_SENTINEL_SDK_FILE;
 const scriptFile = process.env.OPENAI_SENTINEL_QUICKJS_SCRIPT;
+const realSetTimeout = globalThis.setTimeout.bind(globalThis);
+const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
+
+function normalizeHeaders(input) {
+  const out = {};
+  if (!input) return out;
+  if (typeof input.forEach === 'function') {
+    input.forEach((v, k) => { out[String(k)] = String(v); });
+  } else if (Array.isArray(input)) {
+    for (const pair of input) {
+      if (Array.isArray(pair) && pair.length >= 2) out[String(pair[0])] = String(pair[1]);
+    }
+  } else if (typeof input === 'object') {
+    for (const k of Object.keys(input)) {
+      if (input[k] !== undefined) out[k] = String(input[k]);
+    }
+  }
+  return out;
+}
+
+function normalizeBody(body) {
+  if (body == null) return null;
+  if (Buffer.isBuffer(body)) return body;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+  if (body instanceof ArrayBuffer) return Buffer.from(body);
+  return Buffer.from(String(body), 'utf8');
+}
+
+function decodeBody(buf, encoding) {
+  const enc = String(encoding || '').toLowerCase().trim();
+  try {
+    if (enc === 'gzip') return zlib.gunzipSync(buf);
+    if (enc === 'deflate') return zlib.inflateSync(buf);
+    if (enc === 'br' && typeof zlib.brotliDecompressSync === 'function') return zlib.brotliDecompressSync(buf);
+  } catch (_e) {}
+  return buf;
+}
+
+function buildFetchResponse(statusCode, statusMessage, rawHeaders, bodyBuf, finalUrl) {
+  const hdrs = typeof Headers === 'function' ? new Headers() : null;
+  const lowerMap = {};
+  for (const k of Object.keys(rawHeaders || {})) {
+    const val = Array.isArray(rawHeaders[k]) ? rawHeaders[k].join(', ') : String(rawHeaders[k] == null ? '' : rawHeaders[k]);
+    lowerMap[k.toLowerCase()] = val;
+    if (hdrs) {
+      try { hdrs.append(k, val); } catch (_e) {}
+    }
+  }
+  const headersObj = hdrs || {
+    get(name) {
+      const v = lowerMap[String(name || '').toLowerCase()];
+      return v === undefined ? null : v;
+    },
+    has(name) {
+      return Object.prototype.hasOwnProperty.call(lowerMap, String(name || '').toLowerCase());
+    },
+    forEach(cb) {
+      for (const k of Object.keys(lowerMap)) cb(lowerMap[k], k, this);
+    },
+    entries() {
+      return Object.entries(lowerMap)[Symbol.iterator]();
+    },
+  };
+  return {
+    status: statusCode,
+    statusText: statusMessage || '',
+    ok: statusCode >= 200 && statusCode < 300,
+    url: finalUrl,
+    headers: headersObj,
+    async text() { return bodyBuf.toString('utf8'); },
+    async json() { return JSON.parse(bodyBuf.toString('utf8')); },
+    async arrayBuffer() {
+      return bodyBuf.buffer.slice(bodyBuf.byteOffset, bodyBuf.byteOffset + bodyBuf.byteLength);
+    },
+    clone() {
+      return buildFetchResponse(statusCode, statusMessage, rawHeaders, bodyBuf, finalUrl);
+    },
+  };
+}
+
+function proxyFetch(url, init, proxy) {
+  const proxyRaw = String(proxy || '').trim();
+  if (!proxyRaw) {
+    if (typeof fetch !== 'function') {
+      return Promise.reject(new Error('global fetch unavailable'));
+    }
+    return fetch(url, init);
+  }
+
+  const targetHref = typeof url === 'string' ? url : (url && url.url ? url.url : String(url));
+  const targetUrl = new URL(targetHref);
+  const normalizedProxy = /^[a-z]+:\\/\\//i.test(proxyRaw) ? proxyRaw : ('http://' + proxyRaw);
+  const proxyUrl = new URL(normalizedProxy);
+  const proxyPort = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
+  const proxyMod = proxyUrl.protocol === 'https:' ? https : http;
+  const targetPort = Number(targetUrl.port) || (targetUrl.protocol === 'https:' ? 443 : 80);
+
+  const reqInit = init || {};
+  const method = String(reqInit.method || 'GET').toUpperCase();
+  const reqHeaders = normalizeHeaders(reqInit.headers);
+  const bodyBuf = normalizeBody(reqInit.body);
+  if (bodyBuf && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
+    reqHeaders['Content-Length'] = String(bodyBuf.length);
+  }
+
+  let proxyAuthHeader = '';
+  if (proxyUrl.username || proxyUrl.password) {
+    const rawAuth = decodeURIComponent(proxyUrl.username || '') + ':' + decodeURIComponent(proxyUrl.password || '');
+    proxyAuthHeader = 'Basic ' + Buffer.from(rawAuth, 'utf8').toString('base64');
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (val) => { if (!settled) { settled = true; resolve(val); } };
+    const finishReject = (err) => { if (!settled) { settled = true; reject(err); } };
+
+    const handleResponse = (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      res.on('end', () => {
+        const rawBuf = Buffer.concat(chunks);
+        const decoded = decodeBody(rawBuf, res.headers && res.headers['content-encoding']);
+        finishResolve(buildFetchResponse(res.statusCode || 0, res.statusMessage || '', res.headers || {}, decoded, targetUrl.href));
+      });
+      res.on('error', (err) => finishReject(new Error('Proxy response error: ' + (err && err.message ? err.message : String(err)))));
+    };
+
+    if (targetUrl.protocol === 'https:') {
+      const authority = targetUrl.hostname + ':' + targetPort;
+      const connectHeaders = { Host: authority };
+      if (proxyAuthHeader) connectHeaders['Proxy-Authorization'] = proxyAuthHeader;
+
+      const connectReq = proxyMod.request({
+        hostname: proxyUrl.hostname,
+        port: proxyPort,
+        method: 'CONNECT',
+        path: authority,
+        headers: connectHeaders,
+        agent: false,
+      });
+
+      connectReq.setTimeout(timeoutMs, () => {
+        connectReq.destroy(new Error('Proxy CONNECT timeout'));
+      });
+
+      connectReq.on('error', (err) => {
+        finishReject(new Error('Proxy CONNECT error: ' + (err && err.message ? err.message : String(err))));
+      });
+
+      connectReq.on('connect', (connectRes, socket) => {
+        if (connectRes.statusCode !== 200) {
+          socket.destroy();
+          finishReject(new Error('Proxy CONNECT failed: HTTP ' + connectRes.statusCode));
+          return;
+        }
+        socket.on('error', (err) => finishReject(new Error('Proxy tunnel error: ' + (err && err.message ? err.message : String(err)))));
+        const tlsSocket = tls.connect({
+          socket: socket,
+          servername: targetUrl.hostname,
+        });
+        tlsSocket.on('error', (err) => finishReject(new Error('Proxy TLS error: ' + (err && err.message ? err.message : String(err)))));
+
+        const req = https.request({
+          hostname: targetUrl.hostname,
+          port: targetPort,
+          path: (targetUrl.pathname || '/') + (targetUrl.search || ''),
+          method: method,
+          headers: reqHeaders,
+          agent: false,
+          createConnection: () => tlsSocket,
+        }, handleResponse);
+
+        req.setTimeout(timeoutMs, () => {
+          req.destroy(new Error('Proxy HTTPS request timeout'));
+        });
+        req.on('error', (err) => finishReject(new Error('Proxy HTTPS error: ' + (err && err.message ? err.message : String(err)))));
+        if (bodyBuf) req.write(bodyBuf);
+        req.end();
+      });
+
+      connectReq.end();
+      return;
+    }
+
+    const httpHeaders = Object.assign({ Host: targetUrl.host }, reqHeaders);
+    if (proxyAuthHeader) httpHeaders['Proxy-Authorization'] = proxyAuthHeader;
+    const req = proxyMod.request({
+      hostname: proxyUrl.hostname,
+      port: proxyPort,
+      path: targetUrl.href,
+      method: method,
+      headers: httpHeaders,
+      agent: false,
+    }, handleResponse);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('Proxy HTTP request timeout'));
+    });
+    req.on('error', (err) => finishReject(new Error('Proxy HTTP error: ' + (err && err.message ? err.message : String(err)))));
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
 
 let input = '';
 process.stdin.setEncoding('utf8');
@@ -98,14 +360,21 @@ process.stdin.on('data', (chunk) => { input += chunk; });
 process.stdin.on('end', async () => {
   try {
     const payload = JSON.parse(input || '{}');
+    const proxyStr = String(payload.proxy || '').trim();
+    delete payload.proxy;
     globalThis.__payload_json = JSON.stringify(payload);
     globalThis.__sdk_source = fs.readFileSync(sdkFile, 'utf8');
     globalThis.__vm_done = false;
     globalThis.__vm_output_json = '';
     globalThis.__vm_error = '';
+    globalThis.__real_setTimeout = realSetTimeout;
+    globalThis.__real_clearTimeout = realClearTimeout;
     if (payload.action === 'observer' || payload.action === 'token') {
-      // Network-capable actions run the SDK with real fetch (node >= 18 global fetch).
-      globalThis.__real_fetch = (typeof fetch === 'function') ? fetch.bind(globalThis) : undefined;
+      if (proxyStr) {
+        globalThis.__real_fetch = (url, init) => proxyFetch(url, init, proxyStr);
+      } else {
+        globalThis.__real_fetch = (typeof fetch === 'function') ? fetch.bind(globalThis) : undefined;
+      }
     }
     const script = fs.readFileSync(scriptFile, 'utf8');
     eval(script);
@@ -115,7 +384,7 @@ process.stdin.on('end', async () => {
       if ((Date.now() - started) > timeoutMs) {
         throw new Error('QuickJS script timeout');
       }
-      await new Promise((resolve) => setTimeout(resolve, 1));
+      await new Promise((resolve) => realSetTimeout(resolve, 1));
     }
 
     if (String(globalThis.__vm_error || '').trim()) {
@@ -181,14 +450,16 @@ def _fetch_sentinel_challenge(
     flow: str,
     request_p: str,
     timeout_ms: int,
+    version: Optional[str] = None,
 ) -> dict:
+    ver = (version or discover_sentinel_version()).strip() or DEFAULT_SENTINEL_VERSION
     body = {"p": request_p, "id": device_id, "flow": flow}
     resp = session.post(
         SENTINEL_REQ_URL,
         data=json.dumps(body, separators=(",", ":")),
         headers={
             "origin": "https://sentinel.openai.com",
-            "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={SENTINEL_VERSION}",
+            "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={ver}",
             "content-type": "text/plain;charset=UTF-8",
             "accept": "*/*",
             "accept-encoding": "gzip, deflate, br, zstd",
@@ -214,6 +485,8 @@ def get_sentinel_token_via_quickjs(
     flow: str = "authorize_continue",
     timeout_ms: int = 45000,
     log: Optional[Callable[[str], None]] = None,
+    page_url: str = "",
+    proxy: str = "",
 ) -> Optional[str]:
     """Try the QuickJS path. Return JSON string on success, None on any failure.
 
@@ -226,14 +499,20 @@ def get_sentinel_token_via_quickjs(
         return None
 
     did = str(device_id or uuid.uuid4())
+    resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
+    effective_proxy = _extract_session_proxy(session, proxy)
     try:
-        sdk_file = _ensure_sdk_file(session, timeout_ms)
+        ver = discover_sentinel_version()
+        sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
 
+        req_payload: dict[str, Any] = {"device_id": did, "page_url": resolved_page_url}
+        if effective_proxy:
+            req_payload["proxy"] = effective_proxy
         requirements = _run_quickjs_action(
             action="requirements",
             sdk_file=sdk_file,
             quickjs_script=quickjs_script,
-            payload={"device_id": did},
+            payload=req_payload,
             timeout_ms=timeout_ms,
         )
         request_p = str(requirements.get("request_p") or "").strip()
@@ -242,22 +521,26 @@ def get_sentinel_token_via_quickjs(
             return None
 
         challenge = _fetch_sentinel_challenge(
-            session, device_id=did, flow=flow, request_p=request_p, timeout_ms=timeout_ms,
+            session, device_id=did, flow=flow, request_p=request_p, timeout_ms=timeout_ms, version=ver,
         )
         c_value = str(challenge.get("token") or "").strip()
         if not c_value:
             log("Sentinel QuickJS failed: challenge token is empty")
             return None
 
+        solve_payload: dict[str, Any] = {
+            "device_id": did,
+            "request_p": request_p,
+            "challenge": challenge,
+            "page_url": resolved_page_url,
+        }
+        if effective_proxy:
+            solve_payload["proxy"] = effective_proxy
         solved = _run_quickjs_action(
             action="solve",
             sdk_file=sdk_file,
             quickjs_script=quickjs_script,
-            payload={
-                "device_id": did,
-                "request_p": request_p,
-                "challenge": challenge,
-            },
+            payload=solve_payload,
             timeout_ms=timeout_ms,
         )
         final_p = str(solved.get("final_p") or solved.get("p") or "").strip()
@@ -290,6 +573,8 @@ def get_sentinel_so_token_via_quickjs(
     flow: str = "checkout_session_approval",
     timeout_ms: int = 30000,
     log: Optional[Callable[[str], None]] = None,
+    page_url: str = "",
+    proxy: str = "",
 ) -> Optional[str]:
     """Generate OpenAI-Sentinel-SO-Token via the SDK's `observer` action."""
     log = log or (lambda m: logger.info(m))
@@ -298,13 +583,23 @@ def get_sentinel_so_token_via_quickjs(
         return None
 
     did = str(device_id or uuid.uuid4())
+    resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
+    effective_proxy = _extract_session_proxy(session, proxy)
     try:
-        sdk_file = _ensure_sdk_file(session, timeout_ms)
+        ver = discover_sentinel_version()
+        sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
+        obs_payload: dict[str, Any] = {
+            "device_id": did,
+            "flow": flow,
+            "page_url": resolved_page_url,
+        }
+        if effective_proxy:
+            obs_payload["proxy"] = effective_proxy
         out = _run_quickjs_action(
             action="observer",
             sdk_file=sdk_file,
             quickjs_script=quickjs_script,
-            payload={"device_id": did, "flow": flow},
+            payload=obs_payload,
             timeout_ms=timeout_ms,
         )
         raw_so = out.get("so_token")

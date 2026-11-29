@@ -1,10 +1,84 @@
-const EXPOSE_PATCH = "return o?r?.[n(63)]?ce({so:o,c:r[n(63)]},t):o:null},t.token=ye,t}({});";
-const EXPOSE_REPLACEMENT =
-  "return o?r?.[n(63)]?ce({so:o,c:r[n(63)]},t):o:null},t.token=ye,t.__debug_n=_n,t.__debug_bindProof=D,t}({});";
-const INSTANCE_PATCH = "var P=new _;";
-const INSTANCE_REPLACEMENT = "var P=new _;globalThis.__debugP=P;";
-const SDK_GLOBAL_PATCH = "var SentinelSDK=";
-const SDK_GLOBAL_REPLACEMENT = "globalThis.SentinelSDK=";
+const SDK_GLOBAL_RE = /\bvar\s+SentinelSDK\s*=/;
+const INSTANCE_RE = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*new\s+([A-Za-z_$][\w$]*)\s*;/g;
+const TURNSTILE_RE = /\.dx\s*\?\s*await\s+([A-Za-z_$][\w$]*)\s*\(/;
+const SO_SNAP_RE = /snapshot_dx\)return null;try\{return await\s+([A-Za-z_$][\w$]*)\(/;
+const SO_COLLECT_RE = /sessionObserverCollectorActive=!0,void\s+([A-Za-z_$][\w$]*)\(/;
+const BIND_PROOF_RE = /\b([A-Za-z_$][\w$]*)\([^(){};]{0,120}cachedProof\b[^(){};]{0,80}\)/g;
+const BIND_CHATREQ_RE = /\b([A-Za-z_$][\w$]*)\([^(){};]{0,120}cachedChatReq\b[^(){};]{0,80}\)/g;
+const EXPORT_TOKEN_RE = /(([A-Za-z_$][\w$]*)\.token\s*=\s*[A-Za-z_$][\w$]*)\s*,\s*\2\s*\}\s*\(\s*\{\s*\}\s*\)/;
+const EXPORT_RETURN_RE = /(return\s+([A-Za-z_$][\w$]*)\s*;?\s*\}\s*\)?\s*\(\s*\{\s*\}\s*\))/;
+
+const BUILTIN_CTORS = new Set([
+  "Map", "Set", "WeakMap", "WeakSet", "Date", "Error", "TypeError", "RangeError",
+  "SyntaxError", "ReferenceError", "RegExp", "Promise", "Array", "Object", "Function",
+  "URL", "URLSearchParams", "Headers", "Request", "Response", "TextEncoder", "TextDecoder",
+  "Uint8Array", "Int8Array", "Uint16Array", "Uint32Array", "Int32Array", "Float32Array",
+  "Float64Array", "ArrayBuffer", "DataView", "Blob", "File", "FormData", "AbortController",
+  "MessageChannel", "BroadcastChannel", "Event", "CustomEvent", "Proxy", "Number", "String", "Boolean",
+]);
+
+const JS_KEYWORDS = new Set([
+  "if", "for", "while", "switch", "catch", "function", "return", "await", "typeof", "void", "new", "delete", "throw",
+]);
+
+function _firstIdentMatch(src, regex) {
+  regex.lastIndex = 0;
+  let m;
+  while ((m = regex.exec(src)) !== null) {
+    const name = m[1];
+    if (name && !JS_KEYWORDS.has(name)) return name;
+  }
+  return null;
+}
+
+function discoverSdkSymbols(sdkSource) {
+  const src = String(sdkSource || "");
+  const turnstileMatch = src.match(TURNSTILE_RE);
+  const soSnapMatch = src.match(SO_SNAP_RE);
+  const soCollectMatch = src.match(SO_COLLECT_RE);
+  const bindProof = _firstIdentMatch(src, BIND_PROOF_RE) || _firstIdentMatch(src, BIND_CHATREQ_RE);
+  return {
+    turnstile: turnstileMatch ? turnstileMatch[1] : null,
+    soSnap: soSnapMatch ? soSnapMatch[1] : null,
+    soCollect: soCollectMatch ? soCollectMatch[1] : null,
+    bindProof: bindProof || null,
+  };
+}
+
+function patchSdkSource(sdkSource) {
+  let sdk = String(sdkSource || "");
+  const symbols = discoverSdkSymbols(sdk);
+
+  sdk = sdk.replace(SDK_GLOBAL_RE, "globalThis.SentinelSDK=");
+
+  INSTANCE_RE.lastIndex = 0;
+  sdk = sdk.replace(INSTANCE_RE, (full, varName, ctorName) => {
+    if (BUILTIN_CTORS.has(ctorName)) return full;
+    return `${full}if(!globalThis.__debugP||(${varName}&&typeof ${varName}.getRequirementsToken==="function"))globalThis.__debugP=${varName};`;
+  });
+
+  const debugEntries = [];
+  if (symbols.turnstile) debugEntries.push(["__debug_n", symbols.turnstile]);
+  if (symbols.soSnap) debugEntries.push(["__debug_soSnap", symbols.soSnap]);
+  if (symbols.soCollect) debugEntries.push(["__debug_soCollect", symbols.soCollect]);
+  if (symbols.bindProof) debugEntries.push(["__debug_bindProof", symbols.bindProof]);
+
+  if (debugEntries.length > 0) {
+    if (EXPORT_TOKEN_RE.test(sdk)) {
+      sdk = sdk.replace(EXPORT_TOKEN_RE, (_full, tokenAssign, expVar) => {
+        const extra = debugEntries.map(([prop, sym]) => `,${expVar}.${prop}=${sym}`).join("");
+        return `${tokenAssign}${extra},${expVar}}({})`;
+      });
+    } else if (EXPORT_RETURN_RE.test(sdk)) {
+      sdk = sdk.replace(EXPORT_RETURN_RE, (full, _retBlock, expVar) => {
+        const extra = debugEntries.map(([prop, sym]) => `${expVar}.${prop}=${sym};`).join("");
+        return `${extra}${full}`;
+      });
+    }
+  }
+
+  return { source: sdk, symbols };
+}
 
 function bytesToBase64(bytes) {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -90,7 +164,27 @@ function createElement(tagName) {
   };
 }
 
+function parsePageUrl(rawUrl) {
+  const fallback = "https://chatgpt.com/";
+  const raw = String(rawUrl || "").trim() || fallback;
+  const href = /^https?:\/\//i.test(raw) ? raw : `${fallback.replace(/\/$/, "")}/${raw.replace(/^\//, "")}`;
+  const m = href.match(/^(https?:)\/\/([^\/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
+  const protocol = m ? m[1] : "https:";
+  const host = m ? m[2] : "chatgpt.com";
+  const hostname = host.replace(/:\d+$/, "");
+  const pathname = m && m[3] ? m[3] : "/";
+  const search = m && m[4] ? m[4] : "";
+  const hash = m && m[5] ? m[5] : "";
+  const origin = `${protocol}//${host}`;
+  return { href, origin, protocol, host, hostname, pathname, search, hash };
+}
+
 function installRuntime(payload) {
+  globalThis.__debugP = undefined;
+  globalThis.SentinelSDK = undefined;
+
+  const pageUrl = parsePageUrl(payload.page_url || "https://chatgpt.com/");
+
   const screen = {
     width: Number(payload.screen_width || 1366),
     height: Number(payload.screen_height || 768),
@@ -107,8 +201,8 @@ function installRuntime(payload) {
     readyState: "complete",
     hidden: false,
     visibilityState: "visible",
-    referrer: "https://auth.openai.com/",
-    URL: "https://auth.openai.com/",
+    referrer: pageUrl.href,
+    URL: pageUrl.href,
     cookie: `oai-did=${encodeURIComponent(payload.device_id || "")}`,
     scripts,
     currentScript: { src: "https://sentinel.openai.com/sentinel/sdk.js", getAttribute() { return null; } },
@@ -198,13 +292,13 @@ function installRuntime(payload) {
       if (/^https?:\/\//i.test(raw)) {
         this.href = raw;
       } else {
-        const b = String(base || "https://auth.openai.com/").replace(/\/$/, "");
+        const b = String(base || pageUrl.href).replace(/\/$/, "");
         this.href = `${b}/${raw.replace(/^\//, "")}`;
       }
-      const m = this.href.match(/^(https?:)\/\/([^\/]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
-      this.protocol = m ? m[1] : "https:";
-      this.host = m ? m[2] : "auth.openai.com";
-      this.hostname = this.host;
+      const m = this.href.match(/^(https?:)\/\/([^\/?#]+)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
+      this.protocol = m ? m[1] : pageUrl.protocol;
+      this.host = m ? m[2] : pageUrl.host;
+      this.hostname = this.host.replace(/:\d+$/, "");
       this.pathname = m && m[3] ? m[3] : "/";
       this.search = m && m[4] ? m[4] : "";
       this.hash = m && m[5] ? m[5] : "";
@@ -230,10 +324,14 @@ function installRuntime(payload) {
     webdriver: false,
   };
   globalThis.location = {
-    href: "https://auth.openai.com/",
-    origin: "https://auth.openai.com",
-    pathname: "/",
-    search: "",
+    href: pageUrl.href,
+    origin: pageUrl.origin,
+    protocol: pageUrl.protocol,
+    host: pageUrl.host,
+    hostname: pageUrl.hostname,
+    pathname: pageUrl.pathname,
+    search: pageUrl.search,
+    hash: pageUrl.hash,
   };
   globalThis.screen = screen;
   globalThis.performance = performance;
@@ -242,11 +340,16 @@ function installRuntime(payload) {
   globalThis.__sentinel_init_pending = [];
   globalThis.__sentinel_token_pending = [];
 
-  globalThis.setTimeout = (cb) => {
-    if (typeof cb === "function") cb();
-    return 1;
-  };
-  globalThis.clearTimeout = () => {};
+  if (typeof globalThis.__real_fetch === "function" && typeof globalThis.__real_setTimeout === "function") {
+    globalThis.setTimeout = globalThis.__real_setTimeout;
+    globalThis.clearTimeout = typeof globalThis.__real_clearTimeout === "function" ? globalThis.__real_clearTimeout : () => {};
+  } else {
+    globalThis.setTimeout = (cb) => {
+      if (typeof cb === "function") cb();
+      return 1;
+    };
+    globalThis.clearTimeout = () => {};
+  }
   globalThis.setInterval = () => 1;
   globalThis.clearInterval = () => {};
   globalThis.requestIdleCallback = (cb) => {
@@ -351,11 +454,8 @@ function installRuntime(payload) {
 }
 
 function loadPatchedSdk(sdkSource) {
-  let sdk = String(sdkSource || "");
-  sdk = sdk.replace(SDK_GLOBAL_PATCH, SDK_GLOBAL_REPLACEMENT);
-  sdk = sdk.replace(INSTANCE_PATCH, INSTANCE_REPLACEMENT);
-  sdk = sdk.replace(EXPOSE_PATCH, EXPOSE_REPLACEMENT);
-  eval(sdk);
+  const { source } = patchSdkSource(sdkSource);
+  eval(source);
 }
 
 async function run(payload, sdkSource) {
@@ -372,19 +472,26 @@ async function run(payload, sdkSource) {
     const requestP = String(payload.request_p || "").trim();
     if (!requestP) throw new Error("missing request_p");
     const finalP = await globalThis.__debugP.getEnforcementToken(challenge);
-    globalThis.SentinelSDK.__debug_bindProof(challenge, requestP);
+    if (globalThis.SentinelSDK && typeof globalThis.SentinelSDK.__debug_bindProof === "function") {
+      globalThis.SentinelSDK.__debug_bindProof(challenge, requestP);
+    }
     const dx = challenge && challenge.turnstile ? challenge.turnstile.dx : null;
-    const tValue = dx ? await globalThis.SentinelSDK.__debug_n(challenge, dx) : null;
+    const tValue =
+      dx && globalThis.SentinelSDK && typeof globalThis.SentinelSDK.__debug_n === "function"
+        ? await globalThis.SentinelSDK.__debug_n(challenge, dx)
+        : null;
     return { final_p: finalP, t: tValue };
   }
 
   if (payload.action === "observer" || payload.action === "token") {
     const flow = String(payload.flow || "").trim();
     if (!flow) throw new Error("missing flow");
-    try {
-      await globalThis.SentinelSDK.init(flow);
-    } catch (e) {
-      // init may fail if already initialized or unavailable; continue
+    if (globalThis.SentinelSDK && typeof globalThis.SentinelSDK.init === "function") {
+      try {
+        await globalThis.SentinelSDK.init(flow);
+      } catch (e) {
+        // init may fail if already initialized or unavailable; continue
+      }
     }
     if (payload.action === "observer") {
       const soToken = await globalThis.SentinelSDK.sessionObserverToken(flow);
@@ -399,21 +506,26 @@ async function run(payload, sdkSource) {
   throw new Error(`unsupported action: ${payload.action}`);
 }
 
-(async () => {
-  try {
-    const payload = JSON.parse(String(globalThis.__payload_json || "{}"));
-    const sdkSource = String(globalThis.__sdk_source || "");
-    const result = await run(payload, sdkSource);
-    globalThis.__vm_output_json = JSON.stringify(result);
-  } catch (error) {
-    const detail = {
-      name: error && error.name ? String(error.name) : "Error",
-      message: error && error.message ? String(error.message) : String(error),
-      stack: error && error.stack ? String(error.stack) : String(error),
-    };
-    const message = `${detail.name}: ${detail.message}\n${detail.stack}`;
-    globalThis.__vm_error = message;
-  } finally {
-    globalThis.__vm_done = true;
-  }
-})();
+globalThis.__discoverSdkSymbols = discoverSdkSymbols;
+globalThis.__patchSdkSource = patchSdkSource;
+
+if (!globalThis.__skip_autorun) {
+  (async () => {
+    try {
+      const payload = JSON.parse(String(globalThis.__payload_json || "{}"));
+      const sdkSource = String(globalThis.__sdk_source || "");
+      const result = await run(payload, sdkSource);
+      globalThis.__vm_output_json = JSON.stringify(result);
+    } catch (error) {
+      const detail = {
+        name: error && error.name ? String(error.name) : "Error",
+        message: error && error.message ? String(error.message) : String(error),
+        stack: error && error.stack ? String(error.stack) : String(error),
+      };
+      const message = `${detail.name}: ${detail.message}\n${detail.stack}`;
+      globalThis.__vm_error = message;
+    } finally {
+      globalThis.__vm_done = true;
+    }
+  })();
+}

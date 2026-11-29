@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import urllib.request
 from typing import Any
 
 _ATTESTATION_RE = re.compile(r'"webDeploymentAttestation"\s*:\s*"([^"]+)"')
@@ -23,7 +24,10 @@ _META_REFRESH_RE = re.compile(r"(?i)url\s*=\s*['\"]?([^'\"\s>]+)")
 _DEFAULT_STRIPE_VERSION = (
     "2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1"
 )
-_DEFAULT_STRIPE_RUNTIME_VERSION = "b0f5e7abe5"
+_DEFAULT_STRIPE_RUNTIME_VERSION = "01fea00c60"
+_STRIPE_JS_URL = "https://js.stripe.com/v3/"
+_STRIPE_RUNTIME_VERSION_RE = re.compile(r'STRIPE_JS_BUILD_SALT\s+[0-9a-f]+\*/"([0-9a-f]{8,16})"')
+_CACHED_STRIPE_RUNTIME_VERSION: str | None = None
 
 
 def extract_attestation(html: str) -> str:
@@ -74,6 +78,45 @@ def _env_with_rail(base_key: str, rail_id: str = "") -> str:
     return str(os.environ.get(base_key) or "").strip()
 
 
+def discover_stripe_runtime_version(
+    *,
+    rail_id: str = "",
+    force_refresh: bool = False,
+    timeout: float = 5.0,
+) -> str:
+    """Discover the current Stripe.js runtime build hash with per-process cache.
+
+    Precedence: PAYRAIL_STRIPE_RUNTIME_VERSION_<RAIL> > PAYRAIL_STRIPE_RUNTIME_VERSION
+    > cached discovered value > fetched from https://js.stripe.com/v3/ > default fallback.
+    Offline-safe: network/parse failures return the default without raising.
+    """
+    global _CACHED_STRIPE_RUNTIME_VERSION
+    env_ver = _env_with_rail("PAYRAIL_STRIPE_RUNTIME_VERSION", rail_id)
+    if env_ver:
+        return env_ver
+    if _CACHED_STRIPE_RUNTIME_VERSION and not force_refresh:
+        return _CACHED_STRIPE_RUNTIME_VERSION
+    try:
+        req = urllib.request.Request(
+            _STRIPE_JS_URL,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "*/*",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        text = raw.decode("utf-8", errors="ignore")
+        match = _STRIPE_RUNTIME_VERSION_RE.search(text)
+        if match:
+            _CACHED_STRIPE_RUNTIME_VERSION = match.group(1)
+            return _CACHED_STRIPE_RUNTIME_VERSION
+    except Exception:
+        pass
+    _CACHED_STRIPE_RUNTIME_VERSION = _DEFAULT_STRIPE_RUNTIME_VERSION
+    return _CACHED_STRIPE_RUNTIME_VERSION
+
+
 def apply_runtime_fingerprint(
     confirm_form: dict[str, str],
     *,
@@ -95,7 +138,7 @@ def apply_runtime_fingerprint(
         ov.get("stripe_runtime_version")
         or _env_with_rail("PAYRAIL_STRIPE_RUNTIME_VERSION", rail_id)
         or confirm_form.get("version")
-        or _DEFAULT_STRIPE_RUNTIME_VERSION
+        or discover_stripe_runtime_version(rail_id=rail_id)
     ).strip()
     if version:
         confirm_form["version"] = version
