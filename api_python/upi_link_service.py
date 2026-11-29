@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 from curl_cffi import requests as curl_requests
@@ -329,7 +330,9 @@ def _proxy_with_fresh_sid(proxy: str) -> str:
     proxy = str(proxy or '').strip()
     if not proxy:
         return proxy
-    return re.sub('sid-[^-:@]*-t-', f'sid-{uuid.uuid4().hex[:8]}-t-', proxy)
+    if re.search('sid-[^-:@]*-t-', proxy):
+        return re.sub('sid-[^-:@]*-t-', f'sid-{uuid.uuid4().hex[:8]}-t-', proxy)
+    return re.sub('sid-[A-Za-z0-9_-]+', f'sid-{uuid.uuid4().hex[:8]}', proxy)
 
 def _infer_fail_stage(steps: list[dict[str, str]], error: str) -> str:
     err = str(error or '').lower()
@@ -1136,6 +1139,70 @@ def extract_upi_link(access_token: str, proxy: str | None=None, *, job_id: str='
                 pass
     raise last_error or RuntimeError('extract failed after rebuild retries')
 
+def _pool_approve_attempt(
+    base_headers: dict, approve_body: dict, base_proxy: str, spec: Any,
+) -> tuple[str, str, bool]:
+    """One approve shot with its own client/SID. Returns (result, detail, has_sentinel)."""
+    proxy = _proxy_with_fresh_sid(base_proxy) if base_proxy else base_proxy
+    client = UpiHttpClient(proxy, region=spec.country, accept_language=spec.accept_language, locale=spec.browser_locale)
+    try:
+        try:
+            client.request('POST', 'https://chatgpt.com/backend-api/sentinel/ping', headers=_target_headers(base_headers, '/backend-api/sentinel/ping', 'https://chatgpt.com/'), json_body={}, proxy=proxy, timeout=20.0)
+        except Exception:
+            pass
+        ah = _attach_approve_sentinel(client, dict(base_headers))
+        ah.pop('_upi_sentinel_flow', None)
+        ah.pop('_upi_sentinel_error', None)
+        has_sentinel = bool(ah.get('OpenAI-Sentinel-Token') or ah.get('openai-sentinel-token'))
+        try:
+            st, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/approve', headers=ah, json_body=approve_body, proxy=proxy, timeout=45.0)
+            payload = _json_or_error(st, text, 'chatgpt approve pool')
+            result = _first_string(payload, ['result', 'status', 'state'])
+            return result, f"result={result or 'empty'}; body={text[:180]}", has_sentinel
+        except Exception as exc:
+            return '', f'error={type(exc).__name__}: {str(exc)[:180]}', has_sentinel
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _approve_pool(
+    headers: dict, approve_body: dict, approve_proxy: str, spec: Any, step: Any,
+) -> tuple[bool, str]:
+    """Fire concurrent approve shots across fresh proxy SIDs until one is approved."""
+    keep = max(0, int(os.environ.get('PAYRAIL_APPROVE_POOL_KEEP', '0') or 0))
+    total = max(0, int(os.environ.get('PAYRAIL_APPROVE_POOL_MAX', '0') or 0))
+    if keep <= 1 or total <= 0:
+        return False, ''
+    keep = min(keep, 50)
+    total = min(total, 2000)
+    step('approve pool', 'info', f'concurrency={keep}; max={total}; proxy={_mask_proxy_summary(approve_proxy)}')
+    base_headers = _target_headers(headers, '/backend-api/payments/checkout/approve', f'https://chatgpt.com/checkout/{approve_body.get("processor_entity", "")}/{approve_body.get("checkout_session_id", "")}')
+    fired = 0
+    last_detail = ''
+    with ThreadPoolExecutor(max_workers=keep) as executor:
+        while fired < total:
+            batch = min(keep, total - fired)
+            futures = [executor.submit(_pool_approve_attempt, base_headers, approve_body, approve_proxy, spec) for _ in range(batch)]
+            fired += batch
+            for future in as_completed(futures):
+                try:
+                    result, detail, has_sentinel = future.result()
+                except Exception as exc:
+                    result, detail, has_sentinel = '', f'error={type(exc).__name__}: {str(exc)[:120]}', False
+                last_detail = detail
+                if result == 'approved':
+                    step('approve pool', 'ok', f'hit at fired={fired}; sentinel={has_sentinel}; {detail}')
+                    return True, detail
+                if result == 'blocked':
+                    last_detail = f'blocked; {detail}'
+            step('approve pool tick', 'info', f'fired={fired}/{total}; last={last_detail[:120]}')
+            time.sleep(0.5)
+    return False, last_detail
+
+
 def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[dict[str, str]], *, spec: Any) -> dict[str, Any]:
     india_base = client.base_proxy
     checkout_proxy = proxy_for_region(india_base, spec.country) or india_base
@@ -1312,42 +1379,55 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
         approve_headers = _target_headers(headers, '/backend-api/payments/checkout/approve', referer)
         approved = False
         last_approve_detail = ''
-        for i in range(1, MAX_APPROVE_ATTEMPTS + 1):
-            current_approve_proxy = approve_proxy if i == 1 else _proxy_with_fresh_sid(approve_proxy)
-            _human_pause('short' if i == 1 else 'med')
-            client.request('POST', 'https://chatgpt.com/backend-api/sentinel/ping', headers=_target_headers(headers, '/backend-api/sentinel/ping', 'https://chatgpt.com/'), json_body={}, proxy=current_approve_proxy)
-            _human_pause('short')
-            current_approve_headers = _attach_approve_sentinel(client, approve_headers)
-            sentinel_flow = str(current_approve_headers.pop('_upi_sentinel_flow', '') or '')
-            sentinel_err = str(current_approve_headers.pop('_upi_sentinel_error', '') or '')
-            has_sentinel = bool(current_approve_headers.get('OpenAI-Sentinel-Token') or current_approve_headers.get('openai-sentinel-token'))
-            step('approve sentinel', 'ok' if has_sentinel else 'warn', f"attached flow={sentinel_flow}; len={len((current_approve_headers.get('OpenAI-Sentinel-Token') or current_approve_headers.get('openai-sentinel-token') or ''))}" if has_sentinel else f"missing sentinel; err={sentinel_err or 'empty token'}")
-            if i > 1:
-                step('approve retry', 'info', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}; fresh sid + sentinel')
-            st, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/approve', headers=current_approve_headers, json_body=approve_body, proxy=current_approve_proxy)
-            payload = _json_or_error(st, text, 'chatgpt approve')
-            result = _first_string(payload, ['result', 'status', 'state'])
-            last_approve_detail = f"result={result or 'empty'}; body={text[:240]}"
-            if result == 'approved':
-                step('approve', 'ok', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}')
-                polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec)
-                if polled:
-                    stripe_redirect = polled
-                    approved = True
-                    break
-                raise RuntimeError('approved but redirect not ready after polling; rebuilding checkout from start')
-            step('approve response', 'warn' if result == 'blocked' else 'info', last_approve_detail)
-            if result == 'blocked':
-                raise RuntimeError('chatgpt approve blocked by risk control: result=blocked')
-            quick_url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=2, sleep_sec=0.8, quiet=True, spec=spec)
-            if quick_url:
-                stripe_redirect = quick_url
+
+        pool_hit, pool_detail = _approve_pool(headers, approve_body, approve_proxy, spec, step)
+        last_approve_detail = pool_detail
+        if pool_hit:
+            polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec)
+            if polled:
+                stripe_redirect = polled
                 approved = True
-                step('approve poll shortcut', 'ok', 'redirect ready before approve succeeded')
-                break
-            time.sleep(1.0)
+                step('approve pool redirect', 'ok', 'midtrans redirect materialized')
+            else:
+                step('approve pool redirect', 'warn', 'approved but redirect not ready; falling back to sequential retry')
+
         if not approved:
-            raise RuntimeError(f'chatgpt approve failed after retries: {last_approve_detail}')
+            for i in range(1, MAX_APPROVE_ATTEMPTS + 1):
+                current_approve_proxy = approve_proxy if i == 1 else _proxy_with_fresh_sid(approve_proxy)
+                _human_pause('short' if i == 1 else 'med')
+                client.request('POST', 'https://chatgpt.com/backend-api/sentinel/ping', headers=_target_headers(headers, '/backend-api/sentinel/ping', 'https://chatgpt.com/'), json_body={}, proxy=current_approve_proxy)
+                _human_pause('short')
+                current_approve_headers = _attach_approve_sentinel(client, approve_headers)
+                sentinel_flow = str(current_approve_headers.pop('_upi_sentinel_flow', '') or '')
+                sentinel_err = str(current_approve_headers.pop('_upi_sentinel_error', '') or '')
+                has_sentinel = bool(current_approve_headers.get('OpenAI-Sentinel-Token') or current_approve_headers.get('openai-sentinel-token'))
+                step('approve sentinel', 'ok' if has_sentinel else 'warn', f"attached flow={sentinel_flow}; len={len((current_approve_headers.get('OpenAI-Sentinel-Token') or current_approve_headers.get('openai-sentinel-token') or ''))}" if has_sentinel else f"missing sentinel; err={sentinel_err or 'empty token'}")
+                if i > 1:
+                    step('approve retry', 'info', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}; fresh sid + sentinel')
+                st, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/approve', headers=current_approve_headers, json_body=approve_body, proxy=current_approve_proxy)
+                payload = _json_or_error(st, text, 'chatgpt approve')
+                result = _first_string(payload, ['result', 'status', 'state'])
+                last_approve_detail = f"result={result or 'empty'}; body={text[:240]}"
+                if result == 'approved':
+                    step('approve', 'ok', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}')
+                    polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec)
+                    if polled:
+                        stripe_redirect = polled
+                        approved = True
+                        break
+                    raise RuntimeError('approved but redirect not ready after polling; rebuilding checkout from start')
+                step('approve response', 'warn' if result == 'blocked' else 'info', last_approve_detail)
+                if result == 'blocked':
+                    raise RuntimeError('chatgpt approve blocked by risk control: result=blocked')
+                quick_url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=2, sleep_sec=0.8, quiet=True, spec=spec)
+                if quick_url:
+                    stripe_redirect = quick_url
+                    approved = True
+                    step('approve poll shortcut', 'ok', 'redirect ready before approve succeeded')
+                    break
+                time.sleep(1.0)
+            if not approved:
+                raise RuntimeError(f'chatgpt approve failed after retries: {last_approve_detail}')
     if not stripe_redirect:
         stripe_redirect = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, spec=spec)
     long_url = _resolve_external_redirect(client, stripe_redirect, provider_proxy, spec=spec) or stripe_redirect

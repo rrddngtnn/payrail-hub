@@ -404,6 +404,22 @@ def test_token_and_session_cookie_parsing():
     assert _extract_session_token_from_raw(cookie_hdr) == "hdr_tok_999"
 
 
+def test_gopay_approve_pool_defaults_disabled_and_fresh_sid():
+    from api_python.rail_specs import GOPAY_SPEC
+    from api_python.upi_link_service import _approve_pool, _proxy_with_fresh_sid
+
+    for key in ("PAYRAIL_APPROVE_POOL_KEEP", "PAYRAIL_APPROVE_POOL_MAX"):
+        os.environ.pop(key, None)
+    assert _approve_pool({}, {}, "", GOPAY_SPEC, lambda *a, **k: None)[0] is False
+
+    proxy = "http://u:p__cr.id;sessttl.30:pass@gw.example.com:10000"
+    assert _proxy_with_fresh_sid(proxy) == proxy
+    sid_proxy = "http://u:zone-custom-region-ID-st-abc123-sid-old123:pass@gw.example.com:10000"
+    fresh = _proxy_with_fresh_sid(sid_proxy)
+    assert "-sid-old123" not in fresh
+    assert "-sid-" in fresh and "-t-" not in fresh
+
+
 def test_gopay_midtrans_redirect_chain_and_action_extraction():
     from api_python.rail_specs import GOPAY_SPEC
     from api_python.upi_link_service import (
