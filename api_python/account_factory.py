@@ -12,14 +12,13 @@ import json
 import random
 import re
 import string
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from email import policy
 from email.parser import BytesParser
 from typing import Any, Callable
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 AUTH_ORIGIN = "https://auth.openai.com"
 CHATGPT_ORIGIN = "https://chatgpt.com"
@@ -28,20 +27,27 @@ CLIENT_ID = "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"
 SCOPE = "openid email profile offline_access model.request model.read organization.read organization.write"
 
 _OTP_RE = re.compile(r"\b(\d{6})\b")
+_NAV_ID_RE = re.compile(r'(?:documentNavigationId|navigationId)["\']?\s*[:=]\s*["\']([A-Za-z0-9._-]{4,128})["\']', re.I)
+_SAFE_NAV_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,128}$")
 _IGNORED_CODE_KEYS = frozenset({
     "id", "message_id", "msgid", "status", "status_code", "timestamp", "created_at",
-    "updated_at", "received_at", "receivedDateTime", "port", "count", "total", "code_id",
+    "updated_at", "received_at", "receiveddatetime", "port", "count", "total", "code_id",
 })
 _CODE_KEYS = (
     "verification_code", "verificationcode", "verify_code", "verifycode", "mail_code",
     "mailcode", "otp", "one_time_code", "onetimecode", "code",
 )
 _TEXT_KEYS = (
-    "bodyPreview", "text_content", "html_content", "content", "text", "html", "raw", "body", "message",
+    "bodypreview", "text_content", "html_content", "content", "text", "html", "raw", "body", "message", "subject",
 )
+_MESSAGE_ID_KEYS = frozenset({"message_id", "msgid", "id"})
+_SENDER_KEYS = frozenset({"from", "sender", "from_address", "sender_email", "mail_from"})
+_RECIPIENT_KEYS = frozenset({
+    "to", "recipient", "recipients", "torecipients", "to_address", "recipient_email", "email", "delivered_to",
+})
+_COOKIE_DOMAINS = ("chatgpt.com", ".openai.com")
 _FIRST_NAMES = ("Aarav", "Dewi", "Lars", "Maya", "Rizky", "Sanne", "Arjun", "Linh", "Noah", "Priya")
 _LAST_NAMES = ("Sharma", "Santoso", "Jansen", "Nguyen", "Patel", "Wijaya", "Visser", "Kumar", "Hartono", "Silva")
-_LAST_SENTINEL_CONTEXT = threading.local()
 
 
 @dataclass(frozen=True)
@@ -129,33 +135,124 @@ def _code_allowed(value: str, *, excluded: tuple[str, ...] = (), baseline: str =
     return code
 
 
+def _extract_address_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for sub in value.values():
+            text = _extract_address_text(sub)
+            if text:
+                parts.append(text)
+        return " ".join(parts)
+    if isinstance(value, (list, tuple)):
+        parts = [_extract_address_text(item) for item in value]
+        return " ".join(p for p in parts if p)
+    return ""
+
+
+def _dict_rejected_by_filters(
+    obj: dict[str, Any],
+    *,
+    seen_ids: set[str],
+    sender_contains: str,
+    recipient_contains: str,
+) -> bool:
+    lower_items = {str(k).strip().lower(): v for k, v in obj.items()}
+    if seen_ids:
+        for key in _MESSAGE_ID_KEYS:
+            val = lower_items.get(key)
+            if isinstance(val, (str, int)) and not isinstance(val, bool):
+                norm = str(val).strip().lower()
+                if norm and (norm in seen_ids or norm.strip("<>") in seen_ids):
+                    return True
+    if sender_contains:
+        sender_vals = [_extract_address_text(lower_items[k]) for k in _SENDER_KEYS if k in lower_items]
+        sender_vals = [s for s in sender_vals if s]
+        if sender_vals and not any(sender_contains in s.lower() for s in sender_vals):
+            return True
+    if recipient_contains:
+        recip_vals = [_extract_address_text(lower_items[k]) for k in _RECIPIENT_KEYS if k in lower_items]
+        recip_vals = [r for r in recip_vals if r]
+        if recip_vals and not any(recipient_contains in r.lower() for r in recip_vals):
+            return True
+    return False
+
+
 def _find_code(
     value: Any,
     *,
     excluded: tuple[str, ...] = (),
     baseline: str = "",
+    seen_message_ids: tuple[str, ...] = (),
+    sender_contains: str = "",
+    recipient_contains: str = "",
     _ignore_keys: bool = True,
 ) -> str:
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        if 100000 <= value <= 999999:
+            return _code_allowed(str(value), excluded=excluded, baseline=baseline)
+        return ""
     if isinstance(value, str):
         for match in _OTP_RE.finditer(value):
             allowed = _code_allowed(match.group(1), excluded=excluded, baseline=baseline)
             if allowed:
                 return allowed
         return ""
+    seen_ids = {str(x).strip().lower().strip("<>") for x in (seen_message_ids or ()) if str(x).strip()}
+    sender_needle = str(sender_contains or "").strip().lower()
+    recipient_needle = str(recipient_contains or "").strip().lower()
     if isinstance(value, dict):
+        if _dict_rejected_by_filters(
+            value,
+            seen_ids=seen_ids,
+            sender_contains=sender_needle,
+            recipient_contains=recipient_needle,
+        ):
+            return ""
+        by_lower: dict[str, list[Any]] = {}
         for key, item in value.items():
-            if _ignore_keys and str(key).strip().lower() in _IGNORED_CODE_KEYS:
+            by_lower.setdefault(str(key).strip().lower(), []).append(item)
+
+        kwargs = {
+            "excluded": excluded,
+            "baseline": baseline,
+            "seen_message_ids": seen_message_ids,
+            "sender_contains": sender_contains,
+            "recipient_contains": recipient_contains,
+            "_ignore_keys": _ignore_keys,
+        }
+        visited: set[str] = set()
+        for tier in (_CODE_KEYS, _TEXT_KEYS):
+            for key_name in tier:
+                if key_name in by_lower:
+                    visited.add(key_name)
+                    for item in by_lower[key_name]:
+                        found = _find_code(item, **kwargs)
+                        if found:
+                            return found
+        for key, item in value.items():
+            lower_key = str(key).strip().lower()
+            if lower_key in visited:
                 continue
-            found = _find_code(
-                item, excluded=excluded, baseline=baseline, _ignore_keys=_ignore_keys,
-            )
+            if _ignore_keys and lower_key in _IGNORED_CODE_KEYS:
+                continue
+            found = _find_code(item, **kwargs)
             if found:
                 return found
         return ""
     if isinstance(value, (list, tuple)):
         for item in value:
             found = _find_code(
-                item, excluded=excluded, baseline=baseline, _ignore_keys=_ignore_keys,
+                item,
+                excluded=excluded,
+                baseline=baseline,
+                seen_message_ids=seen_message_ids,
+                sender_contains=sender_contains,
+                recipient_contains=recipient_contains,
+                _ignore_keys=_ignore_keys,
             )
             if found:
                 return found
@@ -170,33 +267,46 @@ def fetch_otp_imap(config: MailConfig, email: str, *, since_ts: float) -> str:
         conn.login(config.imap_user, config.imap_password)
         conn.select(config.imap_mailbox or "INBOX")
         criteria = f'(UNSEEN SINCE "{time.strftime("%d-%b-%Y", time.localtime(since_ts - 60))}")'
-        typ, data = b"", []
+        use_uid = False
+        typ, data = "", []
         if hasattr(conn, "uid"):
-            try:
-                typ, data = conn.uid("SEARCH", None, criteria)
-            except Exception:
-                typ, data = "", []
-        if typ != "OK" or not data or not data[0]:
+            for search_criteria in (criteria, "ALL"):
+                try:
+                    typ, data = conn.uid("SEARCH", None, search_criteria)
+                    if typ == "OK" and data and data[0]:
+                        use_uid = True
+                        break
+                except Exception:
+                    typ, data = "", []
+        if not use_uid:
             typ, data = conn.search(None, criteria)
-        if typ != "OK" or not data or not data[0]:
-            typ, data = conn.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                typ, data = conn.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                return ""
+        seen_ids = {str(x).strip().lower().strip("<>") for x in (config.seen_message_ids or ()) if str(x).strip()}
         ids = (data[0] or b"").split()[-20:]
         for mid in reversed(ids):
-            msg_data = None
-            if hasattr(conn, "uid"):
-                try:
-                    st, fetched = conn.uid("FETCH", mid, "(BODY.PEEK[])")
-                    if st == "OK":
-                        msg_data = fetched
-                except Exception:
-                    msg_data = None
-            if not msg_data:
-                st, msg_data = conn.fetch(mid, "(RFC822)")
-                if st != "OK":
-                    continue
-            if not msg_data or not isinstance(msg_data[0], tuple):
+            mid_str = mid.decode("ascii", errors="ignore").strip() if isinstance(mid, bytes) else str(mid).strip()
+            if mid_str and mid_str.lower() in seen_ids:
                 continue
-            msg = BytesParser(policy=policy.default).parsebytes(msg_data[0][1])
+            if use_uid:
+                st, msg_data = conn.uid("FETCH", mid, "(BODY.PEEK[])")
+            else:
+                st, msg_data = conn.fetch(mid, "(RFC822)")
+            if st != "OK" or not msg_data:
+                continue
+            raw_bytes = None
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    raw_bytes = bytes(part[1])
+                    break
+            if not raw_bytes:
+                continue
+            msg = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+            msg_id_hdr = str(msg.get("Message-ID", "") or "").strip().lower().strip("<>")
+            if msg_id_hdr and msg_id_hdr in seen_ids:
+                continue
             sender = str(msg.get("From", "") or "")
             recipient = str(msg.get("To", "") or "")
             if config.sender_contains and config.sender_contains.lower() not in sender.lower():
@@ -224,15 +334,27 @@ def _otp_filters(config: MailConfig) -> dict[str, Any]:
     return {
         "excluded": tuple(config.excluded_otps or ()),
         "baseline": str(config.baseline_code or ""),
+        "seen_message_ids": tuple(config.seen_message_ids or ()),
+        "sender_contains": str(config.sender_contains or ""),
+        "recipient_contains": str(config.recipient_contains or ""),
     }
 
 
-def fetch_otp_api(config: MailConfig, email: str, *, since_ts: float = 0.0) -> str:
+def fetch_otp_api(
+    config: MailConfig,
+    email: str,
+    *,
+    since_ts: float = 0.0,
+    timeout_cap: float | None = None,
+) -> str:
     if not config.api_url:
         return ""
     from curl_cffi import requests as curl_requests
 
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    method = str(config.api_method or "POST").strip().upper() or "POST"
+    headers = {"Accept": "application/json"}
+    if method != "GET":
+        headers["Content-Type"] = "application/json"
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
     provider = str(config.api_provider or "generic").strip().lower()
@@ -244,16 +366,24 @@ def fetch_otp_api(config: MailConfig, email: str, *, since_ts: float = 0.0) -> s
         params.setdefault("after", int(since_ts))
     if config.api_keyword:
         params.setdefault("keyword", config.api_keyword)
-    if config.api_wait_ms:
-        params.setdefault("wait_ms", int(config.api_wait_ms))
+    wait_ms = max(0, int(config.api_wait_ms or 0))
+    if wait_ms > 0:
+        params.setdefault("wait_ms", wait_ms)
+
+    req_timeout = max(15.0, (wait_ms / 1000.0) + 5.0)
+    if timeout_cap is not None:
+        req_timeout = max(1.0, min(req_timeout, float(timeout_cap)))
 
     body = json.dumps({"email": email, "to": email, **params}).encode()
     session = curl_requests.Session()
     try:
-        if config.api_method.upper() == "GET":
-            resp = session.get(config.api_url, headers=headers, params=params, timeout=15)
+        if method == "GET":
+            resp = session.get(config.api_url, headers=headers, params=params, timeout=req_timeout)
         else:
-            resp = session.post(config.api_url, headers=headers, data=body, timeout=15)
+            resp = session.post(config.api_url, headers=headers, data=body, timeout=req_timeout)
+        status_code = int(getattr(resp, "status_code", 200) or 0)
+        if status_code < 200 or status_code >= 300:
+            return ""
         raw = resp.text or ""
         try:
             data = json.loads(raw)
@@ -270,9 +400,10 @@ def wait_for_otp(config: MailConfig, email: str, *, since_ts: float, step: Calla
         return _find_code(config.otp, **_otp_filters(config))
     deadline = time.time() + max(5.0, float(config.timeout or 90.0))
     while time.time() < deadline:
+        remaining = max(1.0, deadline - time.time())
         try:
             code = (
-                fetch_otp_api(config, email, since_ts=since_ts)
+                fetch_otp_api(config, email, since_ts=since_ts, timeout_cap=remaining)
                 if mode == "api"
                 else fetch_otp_imap(config, email, since_ts=since_ts)
             )
@@ -284,7 +415,7 @@ def wait_for_otp(config: MailConfig, email: str, *, since_ts: float, step: Calla
             if step:
                 step("otp received", "ok", f"mode={mode}")
             return code
-        time.sleep(3.0)
+        time.sleep(min(3.0, max(0.0, deadline - time.time())))
     return ""
 
 
@@ -358,7 +489,6 @@ def _sentinel_context(
     if include_so_token and context["so_token"]:
         headers["OpenAI-Sentinel-SO-Token"] = context["so_token"]
     context["headers"] = headers
-    _LAST_SENTINEL_CONTEXT.ctx = context
     return context
 
 
@@ -400,12 +530,26 @@ def _seed_cookies(session: Any, config: RegistrationConfig, device_id: str, oai_
     ):
         if str(val or "").strip():
             values.append((name, str(val).strip()))
-    for domain in (".openai.com", "chatgpt.com", ".auth.openai.com", "auth.openai.com"):
+    for domain in _COOKIE_DOMAINS:
         for name, val in values:
+            if name == "oai-sc" and not str(val or "").strip():
+                continue
             try:
                 jar.set(name, val, domain=domain, path="/")
             except Exception:
                 pass
+
+
+def _update_oai_sc_cookie(session: Any, oai_sc: str) -> None:
+    jar = getattr(session, "cookies", None)
+    val = str(oai_sc or "").strip()
+    if jar is None or not hasattr(jar, "set") or not val:
+        return
+    for domain in _COOKIE_DOMAINS:
+        try:
+            jar.set("oai-sc", val, domain=domain, path="/")
+        except Exception:
+            pass
 
 
 def _auth_call_headers(base: dict[str, str], navigation_id: str) -> dict[str, str]:
@@ -413,14 +557,17 @@ def _auth_call_headers(base: dict[str, str], navigation_id: str) -> dict[str, st
     for key in ("oai-device-id", "oai-session-id"):
         hdrs.pop(key, None)
     hdrs["x-access-flow-invocation-id"] = str(uuid.uuid4())
-    hdrs["x-openai-document-navigation-id"] = str(navigation_id or uuid.uuid4())
-    trace_id = uuid.uuid4().hex
-    parent_id = uuid.uuid4().hex[:16]
-    hdrs["x-datadog-trace-id"] = str(int(trace_id, 16) & 0x7FFFFFFFFFFFFFFF)
-    hdrs["x-datadog-parent-id"] = str(int(parent_id, 16) & 0x7FFFFFFFFFFFFFFF)
+    nav = str(navigation_id or uuid.uuid4()).strip()
+    hdrs["x-openai-document-navigation-id"] = nav if _SAFE_NAV_ID_RE.match(nav) else str(uuid.uuid4())
+    trace_lo = random.getrandbits(63)
+    parent_lo = random.getrandbits(63)
+    trace_hex = f"{trace_lo:016x}"
+    parent_hex = f"{parent_lo:016x}"
+    hdrs["x-datadog-trace-id"] = str(trace_lo)
+    hdrs["x-datadog-parent-id"] = str(parent_lo)
     hdrs["x-datadog-origin"] = "rum"
     hdrs["x-datadog-sampling-priority"] = "1"
-    hdrs["traceparent"] = f"00-{trace_id}-{parent_id}-01"
+    hdrs["traceparent"] = f"00-{trace_hex}-{parent_hex}-01"
     hdrs["tracestate"] = "dd=s:1;o:rum"
     return hdrs
 
@@ -428,8 +575,48 @@ def _auth_call_headers(base: dict[str, str], navigation_id: str) -> dict[str, st
 def _navigation_id_from_html(text: str, override: str = "") -> str:
     if str(override or "").strip():
         return str(override).strip()
-    match = re.search(r'(?:documentNavigationId|navigationId)["\']?\s*[:=]\s*["\']([^"\']+)', str(text or ""), re.I)
+    match = _NAV_ID_RE.search(str(text or ""))
     return str(match.group(1)).strip() if match else str(uuid.uuid4())
+
+
+def _chatgpt_api_headers(base: dict[str, str], path: str) -> dict[str, str]:
+    hdrs = dict(base)
+    hdrs["origin"] = CHATGPT_ORIGIN
+    hdrs["x-openai-target-path"] = path
+    hdrs["x-openai-target-route"] = path
+    return hdrs
+
+
+def _auth_navigation_headers(base: dict[str, str], referer: str) -> dict[str, str]:
+    hdrs = {k: v for k, v in base.items() if k not in {
+        "origin", "oai-device-id", "oai-session-id", "x-openai-target-path", "x-openai-target-route",
+    }}
+    hdrs["referer"] = referer
+    return hdrs
+
+
+def _hop_headers(url: str, base: dict[str, str], device_id: str) -> dict[str, str]:
+    parsed = urlparse(str(url or ""))
+    host = (parsed.hostname or "").lower()
+    hdrs = {
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "accept-language": base.get("accept-language", "en-US,en;q=0.9"),
+        "user-agent": base.get("user-agent", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"),
+        "referer": base.get("referer", CHATGPT_ORIGIN),
+    }
+    if host.endswith("chatgpt.com"):
+        hdrs["origin"] = CHATGPT_ORIGIN
+        hdrs["oai-device-id"] = device_id
+        hdrs["x-openai-target-path"] = parsed.path or "/"
+        hdrs["x-openai-target-route"] = parsed.path or "/"
+    return hdrs
+
+
+def _ok_send_status(status: int) -> bool:
+    try:
+        return int(status) in (200, 201, 202, 204, 302, 303)
+    except Exception:
+        return False
 
 
 def register_account(config: RegistrationConfig, *, step: Callable | None = None) -> dict[str, Any]:
@@ -442,42 +629,36 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
     email = str(config.email or "").strip()
     if "@" not in email:
         raise ValueError("valid email is required")
-    password = str(config.password or "").strip() or _gen_password()
     proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
     device_id = str(uuid.uuid4())
     session = curl_requests.Session(impersonate="chrome131")
-    headers = {
+    base_headers = {
         "accept": "application/json, text/plain, */*",
         "accept-language": "en-US,en;q=0.9",
         "origin": CHATGPT_ORIGIN,
         "referer": f"{CHATGPT_ORIGIN}/auth/login",
         "user-agent": session.headers.get("User-Agent") or "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
         "oai-device-id": device_id,
-        "x-openai-target-path": "/api/auth/csrf",
-        "x-openai-target-route": "/api/auth/csrf",
     }
 
     try:
+        _seed_cookies(session, config, device_id)
         emit("warmup", "ok", f"email={email.split('@')[0]}***")
-        session.get(f"{CHATGPT_ORIGIN}/auth/login", headers=headers, proxies=proxies, timeout=20)
-        csrf_headers = dict(headers)
-        csrf_headers["x-openai-target-path"] = "/api/auth/csrf"
-        csrf_headers["x-openai-target-route"] = "/api/auth/csrf"
-        csrf_resp = session.get(f"{CHATGPT_ORIGIN}/api/auth/csrf", headers=csrf_headers, proxies=proxies, timeout=20)
+        session.get(f"{CHATGPT_ORIGIN}/auth/login", headers=dict(base_headers), proxies=proxies, timeout=20)
+        csrf_resp = session.get(
+            f"{CHATGPT_ORIGIN}/api/auth/csrf",
+            headers=_chatgpt_api_headers(base_headers, "/api/auth/csrf"),
+            proxies=proxies, timeout=20,
+        )
         csrf = str((csrf_resp.json() or {}).get("csrfToken") or "").strip()
         if not csrf:
             raise RuntimeError("csrf token missing")
 
-        signin_headers = dict(headers)
-        signin_headers["x-openai-target-path"] = "/api/auth/signin/openai"
-        signin_headers["x-openai-target-route"] = "/api/auth/signin/openai"
         signin = session.post(
             f"{CHATGPT_ORIGIN}/api/auth/signin/openai",
-            headers=signin_headers,
+            headers=_chatgpt_api_headers(base_headers, "/api/auth/signin/openai"),
             json={"csrfToken": csrf, "callbackUrl": CALLBACK_URL, "json": True},
-            proxies=proxies,
-            timeout=25,
-            allow_redirects=False,
+            proxies=proxies, timeout=25, allow_redirects=False,
         )
         auth_url = ""
         if signin.status_code in (301, 302, 303, 307, 308):
@@ -504,100 +685,91 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             "screen_hint": "signup",
         })
         authorize_url = urlunparse(parsed._replace(query=urlencode(query)))
-        auth_headers = dict(headers)
-        auth_headers["referer"] = f"{CHATGPT_ORIGIN}/"
-        auth_resp = session.get(authorize_url, headers=auth_headers, proxies=proxies, timeout=30, allow_redirects=True)
+        authorize_headers = _auth_navigation_headers(base_headers, f"{CHATGPT_ORIGIN}/")
+        auth_resp = session.get(authorize_url, headers=authorize_headers, proxies=proxies, timeout=30, allow_redirects=True)
         final_url = str(getattr(auth_resp, "url", None) or authorize_url)
         password_flow = "password" in final_url
         emit("authorize", "ok", f"step={'password' if password_flow else 'otp'}")
 
         navigation_id = _navigation_id_from_html(getattr(auth_resp, "text", ""), config.document_navigation_id)
-        auth_base = dict(headers)
+        auth_base = _auth_navigation_headers(
+            base_headers,
+            f"{AUTH_ORIGIN}/create-account/password" if password_flow else f"{AUTH_ORIGIN}/",
+        )
         auth_base["origin"] = AUTH_ORIGIN
-        auth_base.pop("x-openai-target-path", None)
-        auth_base.pop("x-openai-target-route", None)
-        auth_base.pop("oai-device-id", None)
-        auth_base["referer"] = f"{AUTH_ORIGIN}/create-account/password" if password_flow else f"{AUTH_ORIGIN}/"
+
+        password_used = ""
+        otp_issued_at = time.time()
+
+        def _proof(flow: str, page_url: str, include_so: bool = False) -> dict[str, Any]:
+            ctx = _sentinel_context(
+                session, device_id, flow, config.proxy,
+                user_agent=base_headers["user-agent"], accept_language=base_headers["accept-language"],
+                page_url=page_url, include_so_token=include_so,
+            )
+            _update_oai_sc_cookie(session, ctx.get("oai_sc", ""))
+            return ctx
 
         if password_flow:
-            proof = _sentinel(
-                session, device_id, "username_password_create", config.proxy,
-                user_agent=headers["user-agent"], accept_language=headers["accept-language"],
-                page_url=f"{AUTH_ORIGIN}/create-account/password",
-            )
-            _seed_cookies(session, config, device_id, getattr(_LAST_SENTINEL_CONTEXT, "ctx", {}).get("oai_sc", ""))
+            password_used = str(config.password or "").strip() or _gen_password()
+            ctx = _proof("username_password_create", f"{AUTH_ORIGIN}/create-account/password", True)
             call_headers = _auth_call_headers(auth_base, navigation_id)
-            call_headers.update(proof)
+            call_headers.update(ctx["headers"])
             reg = session.post(
                 f"{AUTH_ORIGIN}/api/accounts/user/register",
                 headers=call_headers,
-                json={"password": password, "username": email},
-                proxies=proxies,
-                timeout=30,
+                json={"password": password_used, "username": email},
+                proxies=proxies, timeout=30,
             )
             if reg.status_code not in (200, 302):
                 raise RuntimeError(f"user/register failed: HTTP {reg.status_code} {reg.text[:180]}")
             emit("user register", "ok", "password flow")
-            otp_issued_at = time.time()
+            ctx = _proof("authorize_continue", f"{AUTH_ORIGIN}/create-account/password", True)
             call_headers = _auth_call_headers(auth_base, navigation_id)
-            call_headers.update(proof)
-            session.get(f"{AUTH_ORIGIN}/api/accounts/email-otp/send", headers=call_headers, proxies=proxies, timeout=20)
+            call_headers.update(ctx["headers"])
+            otp_issued_at = time.time()
+            otp_send = session.get(
+                f"{AUTH_ORIGIN}/api/accounts/email-otp/send",
+                headers=call_headers, proxies=proxies, timeout=20,
+            )
+            if not _ok_send_status(getattr(otp_send, "status_code", 0)):
+                raise RuntimeError(f"email-otp/send failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
         else:
-            proof = _sentinel(
-                session, device_id, "authorize_continue", config.proxy,
-                user_agent=headers["user-agent"], accept_language=headers["accept-language"],
-                page_url=f"{AUTH_ORIGIN}/",
-            )
-            _seed_cookies(session, config, device_id, getattr(_LAST_SENTINEL_CONTEXT, "ctx", {}).get("oai_sc", ""))
-            otp_issued_at = time.time()
+            ctx = _proof("authorize_continue", f"{AUTH_ORIGIN}/", True)
             call_headers = _auth_call_headers(auth_base, navigation_id)
-            call_headers.update(proof)
-            session.post(
+            call_headers.update(ctx["headers"])
+            otp_issued_at = time.time()
+            otp_send = session.post(
                 f"{AUTH_ORIGIN}/api/accounts/passwordless/send-otp",
-                headers=call_headers,
-                data=b"",
-                proxies=proxies,
-                timeout=25,
+                headers=call_headers, data=b"", proxies=proxies, timeout=25,
             )
+            if not _ok_send_status(getattr(otp_send, "status_code", 0)):
+                raise RuntimeError(f"passwordless/send-otp failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
 
         code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step)
         if not code:
             raise RuntimeError("OTP timeout")
-        proof = _sentinel(
-            session, device_id, str(config.otp_validate_flow or "authorize_continue"), config.proxy,
-            user_agent=headers["user-agent"], accept_language=headers["accept-language"],
-            page_url=auth_base["referer"],
-        )
-        _seed_cookies(session, config, device_id, getattr(_LAST_SENTINEL_CONTEXT, "ctx", {}).get("oai_sc", ""))
+        validate_flow = str(config.otp_validate_flow or "authorize_continue").strip()
+        ctx = _proof(validate_flow, auth_base["referer"], validate_flow == "email_otp_validate")
         call_headers = _auth_call_headers(auth_base, navigation_id)
-        call_headers.update(proof)
+        call_headers.update(ctx["headers"])
         validate = session.post(
             f"{AUTH_ORIGIN}/api/accounts/email-otp/validate",
-            headers=call_headers,
-            json={"code": code},
-            proxies=proxies,
-            timeout=30,
-            allow_redirects=False,
+            headers=call_headers, json={"code": code}, proxies=proxies, timeout=30, allow_redirects=False,
         )
         if validate.status_code not in (200, 302):
             raise RuntimeError(f"email-otp/validate failed: HTTP {validate.status_code} {validate.text[:180]}")
         emit("otp validated", "ok", f"code={code[:2]}****")
 
         name = str(config.name or "").strip() or _random_profile()[0]
-        proof = _sentinel(
-            session, device_id, "oauth_create_account", config.proxy,
-            user_agent=headers["user-agent"], accept_language=headers["accept-language"],
-            page_url=auth_base["referer"],
-        )
-        _seed_cookies(session, config, device_id, getattr(_LAST_SENTINEL_CONTEXT, "ctx", {}).get("oai_sc", ""))
+        ctx = _proof("oauth_create_account", auth_base["referer"], True)
         call_headers = _auth_call_headers(auth_base, navigation_id)
-        call_headers.update(proof)
+        call_headers.update(ctx["headers"])
         created = session.post(
             f"{AUTH_ORIGIN}/api/accounts/create_account",
             headers=call_headers,
             json={"name": name, "birthdate": str(config.birthdate or "1994-05-20")},
-            proxies=proxies,
-            timeout=30,
+            proxies=proxies, timeout=30,
         )
         if created.status_code != 200:
             raise RuntimeError(f"create_account failed: HTTP {created.status_code} {created.text[:180]}")
@@ -606,22 +778,23 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             raise RuntimeError("create_account returned no continue_url")
 
         current = continue_url
-        callback_headers = dict(headers)
-        callback_headers["x-openai-target-path"] = "/api/auth/callback/openai"
-        callback_headers["x-openai-target-route"] = "/api/auth/callback/openai"
         for _ in range(6):
-            resp = session.get(current, headers=callback_headers, proxies=proxies, timeout=25, allow_redirects=False)
+            resp = session.get(
+                current, headers=_hop_headers(current, base_headers, device_id),
+                proxies=proxies, timeout=25, allow_redirects=False,
+            )
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = str(resp.headers.get("Location") or "")
                 if not loc:
                     break
-                current = loc if loc.startswith("http") else f"{CHATGPT_ORIGIN}{loc}"
+                current = urljoin(current, loc)
                 continue
             break
-        session_headers = dict(headers)
-        session_headers["x-openai-target-path"] = "/api/auth/session"
-        session_headers["x-openai-target-route"] = "/api/auth/session"
-        sess = session.get(f"{CHATGPT_ORIGIN}/api/auth/session", headers=session_headers, proxies=proxies, timeout=25)
+        sess = session.get(
+            f"{CHATGPT_ORIGIN}/api/auth/session",
+            headers=_chatgpt_api_headers(base_headers, "/api/auth/session"),
+            proxies=proxies, timeout=25,
+        )
         data = sess.json() if sess.status_code == 200 else {}
         access_token = str((data or {}).get("accessToken") or "").strip()
         if not access_token:
@@ -630,7 +803,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         return {
             "success": True,
             "email": email,
-            "password": password,
+            "password": password_used,
             "access_token": access_token,
             "session_token": str((data or {}).get("sessionToken") or ""),
             "proxy": config.proxy,

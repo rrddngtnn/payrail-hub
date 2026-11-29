@@ -36,6 +36,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -48,8 +49,7 @@ DEFAULT_SENTINEL_VERSION = "20260810913b"
 SENTINEL_FRAME_URL = "https://sentinel.openai.com/backend-api/sentinel/frame.html"
 _SENTINEL_VERSION_RE = re.compile(r"/sentinel/([0-9a-f]{8,20})/sdk\.js")
 _CACHED_SENTINEL_VERSION: Optional[str] = None
-_INTERNAL_OAI_SC_KEY = "_sentinel_oai_sc"
-_OAI_SC_COOKIE_RE = re.compile(r'(?:^|[,;\s])oai-sc="?(?P<val>[^";,\r\n\s]+)"?')
+_OAI_SC_COOKIE_RE = re.compile(r'(?:^|[,;\s])oai-sc="?(?P<val>[^";,\r\n\s]*)"?')
 _THREAD_STATE = threading.local()
 
 SENTINEL_REQ_URL = "https://sentinel.openai.com/backend-api/sentinel/req"
@@ -96,9 +96,7 @@ def _extract_oai_sc_from_response(resp: Any) -> str:
     found = ""
     for raw in cookie_headers:
         for match in _OAI_SC_COOKIE_RE.finditer(raw):
-            val = (match.group("val") or "").strip()
-            if val:
-                found = val
+            found = (match.group("val") or "").strip()
     if found:
         return found
 
@@ -553,9 +551,7 @@ def _fetch_sentinel_challenge(
     payload = resp.json()
     if not isinstance(payload, dict):
         raise RuntimeError("Sentinel challenge response is not a JSON object")
-    oai_sc = _extract_oai_sc_from_response(resp)
-    if oai_sc:
-        payload[_INTERNAL_OAI_SC_KEY] = oai_sc
+    _set_last_oai_sc(_extract_oai_sc_from_response(resp))
     return payload
 
 
@@ -632,8 +628,13 @@ def get_sentinel_token_via_quickjs(
         languages=languages,
     )
     try:
+        deadline = time.monotonic() + max(1.0, float(timeout_ms) / 1000.0)
+
+        def _rem_ms() -> int:
+            return max(1000, int((deadline - time.monotonic()) * 1000))
+
         ver = discover_sentinel_version()
-        sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
+        sdk_file = _ensure_sdk_file(session, _rem_ms(), version=ver)
 
         req_payload: dict[str, Any] = {
             "device_id": did,
@@ -653,24 +654,27 @@ def get_sentinel_token_via_quickjs(
             sdk_file=sdk_file,
             quickjs_script=quickjs_script,
             payload=req_payload,
-            timeout_ms=timeout_ms,
+            timeout_ms=_rem_ms(),
         )
         request_p = str(requirements.get("request_p") or "").strip()
         if not request_p:
             log("Sentinel QuickJS failed: requirements did not return request_p")
             return None
 
-        raw_challenge = _fetch_sentinel_challenge(
-            session, device_id=did, flow=flow, request_p=request_p, timeout_ms=timeout_ms, version=ver,
+        if time.monotonic() >= deadline:
+            log("Sentinel QuickJS failed: deadline exceeded before challenge")
+            return None
+        challenge = _fetch_sentinel_challenge(
+            session, device_id=did, flow=flow, request_p=request_p, timeout_ms=_rem_ms(), version=ver,
         )
-        challenge = dict(raw_challenge)
-        oai_sc = str(challenge.pop(_INTERNAL_OAI_SC_KEY, "") or "").strip()
-        _set_last_oai_sc(oai_sc)
         c_value = str(challenge.get("token") or "").strip()
         if not c_value:
             log("Sentinel QuickJS failed: challenge token is empty")
             return None
 
+        if time.monotonic() >= deadline:
+            log("Sentinel QuickJS failed: deadline exceeded before solve")
+            return None
         solve_payload: dict[str, Any] = {
             "device_id": did,
             "request_p": request_p,
@@ -691,7 +695,7 @@ def get_sentinel_token_via_quickjs(
             sdk_file=sdk_file,
             quickjs_script=quickjs_script,
             payload=solve_payload,
-            timeout_ms=timeout_ms,
+            timeout_ms=_rem_ms(),
         )
         final_p = str(solved.get("final_p") or solved.get("p") or "").strip()
         if not final_p:
@@ -800,35 +804,21 @@ def get_sentinel_context_via_quickjs(
     language: str = "",
     languages: Optional[list[str]] = None,
     accept_language: str = "",
-    include_so_token: bool = True,
+    include_so_token: bool = False,
 ) -> dict[str, Any]:
     """Generate primary Sentinel token, optional secondary SO token, and captured `oai-sc` cookie.
 
     Returns a dict containing at least `token`, `so_token`, `oai_sc`, `flow`, and `page_url`.
     """
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
+    deadline = time.monotonic() + max(1.0, float(timeout_ms) / 1000.0)
     _set_last_oai_sc("")
-    token = get_sentinel_token_via_quickjs(
-        session,
-        device_id,
-        flow=flow,
-        timeout_ms=timeout_ms,
-        log=log,
-        page_url=resolved_page_url,
-        proxy=proxy,
-        user_agent=user_agent,
-        language=language,
-        languages=languages,
-        accept_language=accept_language,
-    )
-    oai_sc = _get_last_oai_sc()
-    so_token: Optional[str] = None
-    if include_so_token and token:
-        so_token = get_sentinel_so_token_via_quickjs(
+    try:
+        token = get_sentinel_token_via_quickjs(
             session,
             device_id,
             flow=flow,
-            timeout_ms=min(timeout_ms, 30000),
+            timeout_ms=timeout_ms,
             log=log,
             page_url=resolved_page_url,
             proxy=proxy,
@@ -837,10 +827,30 @@ def get_sentinel_context_via_quickjs(
             languages=languages,
             accept_language=accept_language,
         )
-    return {
-        "token": token,
-        "so_token": so_token,
-        "oai_sc": oai_sc,
-        "flow": flow,
-        "page_url": resolved_page_url,
-    }
+        oai_sc = _get_last_oai_sc()
+        so_token: Optional[str] = None
+        if include_so_token and token:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms >= 2000:
+                so_token = get_sentinel_so_token_via_quickjs(
+                    session,
+                    device_id,
+                    flow=flow,
+                    timeout_ms=min(remaining_ms, 30000),
+                    log=log,
+                    page_url=resolved_page_url,
+                    proxy=proxy,
+                    user_agent=user_agent,
+                    language=language,
+                    languages=languages,
+                    accept_language=accept_language,
+                )
+        return {
+            "token": token,
+            "so_token": so_token,
+            "oai_sc": oai_sc,
+            "flow": flow,
+            "page_url": resolved_page_url,
+        }
+    finally:
+        _set_last_oai_sc("")

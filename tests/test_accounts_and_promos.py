@@ -388,7 +388,10 @@ def test_register_account_offline_flow(monkeypatch):
     import curl_cffi.requests as curl_requests
 
     monkeypatch.setattr(curl_requests, "Session", FakeSession)
-    monkeypatch.setattr(account_factory, "_sentinel", lambda *a, **kw: {})
+    monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
+        "token": "", "so_token": "", "oai_sc": "", "headers": {},
+        "flow": kw.get("flow", ""), "page_url": kw.get("page_url", ""),
+    })
     monkeypatch.setattr(account_factory, "wait_for_otp", lambda *a, **kw: "654321")
 
     steps: list[tuple[str, str, str]] = []
@@ -535,7 +538,7 @@ def test_sentinel_context_exposes_token_so_and_oai_sc(monkeypatch):
     ctx = account_factory._sentinel_context(
         object(), "did-ctx", "oauth_create_account", "http://proxy.local:8080",
         user_agent="Mozilla/5.0 Chrome/136", accept_language="en-ID,id;q=0.9",
-        page_url="https://auth.openai.com/",
+        page_url="https://auth.openai.com/", include_so_token=True,
     )
     assert ctx["oai_sc"] == "sc_cookie_value"
     assert ctx["headers"]["OpenAI-Sentinel-Token"] == '{"p":"primary"}'
@@ -594,9 +597,17 @@ def test_passwordless_lane_and_auth_headers(monkeypatch):
     import curl_cffi.requests as curl_requests
 
     monkeypatch.setattr(curl_requests, "Session", FakeSession)
-    monkeypatch.setattr(account_factory, "_sentinel", lambda *a, **kw: {
-        "OpenAI-Sentinel-Token": '{"p":"x"}',
-        "OpenAI-Sentinel-SO-Token": '{"so":"y"}',
+    monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
+        "token": '{"p":"x"}',
+        "so_token": '{"so":"y"}',
+        "oai_sc": "",
+        "headers": {
+            "OpenAI-Sentinel-Token": '{"p":"x"}',
+            "OpenAI-Sentinel-SO-Token": '{"so":"y"}',
+            "OAI-Telemetry": "[1,null]",
+        },
+        "flow": kw.get("flow", ""),
+        "page_url": kw.get("page_url", ""),
     })
     monkeypatch.setattr(account_factory, "wait_for_otp", lambda *a, **kw: "246810")
 
@@ -606,6 +617,7 @@ def test_passwordless_lane_and_auth_headers(monkeypatch):
     )
     out = register_account(cfg)
     assert out["success"] is True
+    assert out["password"] == ""
     send_call = [c for c in recorded if c[0].endswith("/api/accounts/passwordless/send-otp")][0]
     assert send_call[2]["data"] == b""
     assert send_call[2]["json"] is None
@@ -642,3 +654,186 @@ def test_account_create_body_new_optional_fields():
     assert body.otp_query_params == {"peek": "true"}
     assert body.excluded_otps == ["111111"]
     assert body.cookie_stable_id == "stable_1"
+
+
+def test_cookie_seed_and_oai_sc_update_use_two_domains():
+    class FakeJar:
+        def __init__(self):
+            self.items: list[tuple[str, str, str]] = []
+
+        def set(self, name, value, domain="", path=""):
+            self.items.append((name, value, domain))
+
+    session = SimpleNamespace(cookies=FakeJar())
+    cfg = RegistrationConfig(
+        email="seed@example.com",
+        proxy="http://proxy.local:8080",
+        cookie_stable_id="stable_1",
+        cf_clearance="cf_1",
+    )
+    account_factory._seed_cookies(session, cfg, "did_seed")
+    domains = sorted({domain for _, _, domain in session.cookies.items})
+    assert domains == ["chatgpt.com", ".openai.com"] or domains == [".openai.com", "chatgpt.com"]
+    assert not any(name == "oai-sc" for name, _, _ in session.cookies.items)
+
+    account_factory._update_oai_sc_cookie(session, "sc_rotated_1")
+    sc_items = [(val, domain) for name, val, domain in session.cookies.items if name == "oai-sc"]
+    assert len(sc_items) == 2
+    assert all(val == "sc_rotated_1" for val, _ in sc_items)
+
+
+def test_navigation_id_regex_and_override():
+    valid = account_factory._navigation_id_from_html('{"documentNavigationId":"nav_abc_123"}')
+    assert valid == "nav_abc_123"
+    assert account_factory._navigation_id_from_html("nav\ninvalid", override="nav_override") == "nav_override"
+    bad = account_factory._navigation_id_from_html('{"documentNavigationId":"bad\nvalue"}')
+    assert "\n" not in bad and len(bad) >= 4
+
+
+def test_sentinel_context_without_so_does_not_emit_so_header(monkeypatch):
+    captured: dict = {}
+
+    def fake_context(session, device_id, **kwargs):
+        captured.update(kwargs)
+        return {"token": '{"p":"primary"}', "so_token": '{"so":"secondary"}', "oai_sc": "", "flow": kwargs.get("flow", "")}
+
+    import sentinel_quickjs
+
+    monkeypatch.setattr(sentinel_quickjs, "get_sentinel_context_via_quickjs", fake_context, raising=False)
+    ctx = account_factory._sentinel_context(
+        object(), "did-noso", "authorize_continue", "http://proxy.local:8080",
+        include_so_token=False,
+    )
+    assert captured["include_so_token"] is False
+    assert "OpenAI-Sentinel-SO-Token" not in ctx["headers"]
+
+
+def test_passwordless_send_failure_fails_fast(monkeypatch):
+    expected_token = _valid_jwt(email="fail@example.com", account_id="acct_fail_01")
+
+    class FakeResp:
+        def __init__(self, status_code=200, json_data=None, text="", headers=None, url=""):
+            self.status_code = status_code
+            self._json_data = json_data
+            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            return self._json_data if self._json_data is not None else json.loads(self.text or "{}")
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"}
+
+        def get(self, url, headers=None, proxies=None, timeout=20, allow_redirects=True):
+            if url.endswith("/auth/login"):
+                return FakeResp(200, text="ok", url=url)
+            if url.endswith("/api/auth/csrf"):
+                return FakeResp(200, json_data={"csrfToken": "csrf_fail"}, url=url)
+            if "authorize" in url:
+                return FakeResp(200, text="otp", url="https://auth.openai.com/create-account/check-email")
+            return FakeResp(200, text="ok", url=url)
+
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
+            if url.endswith("/api/auth/signin/openai"):
+                return FakeResp(200, json_data={"url": "https://auth.openai.com/oauth/authorize?state=st_fail"}, url=url)
+            if url.endswith("/api/accounts/passwordless/send-otp"):
+                return FakeResp(429, text="rate limited 123456", url=url)
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self):
+            pass
+
+    import curl_cffi.requests as curl_requests
+
+    monkeypatch.setattr(curl_requests, "Session", FakeSession)
+    monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
+        "token": "", "so_token": "", "oai_sc": "", "headers": {},
+        "flow": kw.get("flow", ""), "page_url": kw.get("page_url", ""),
+    })
+    cfg = RegistrationConfig(
+        email="fail@example.com", proxy="http://proxy.local:8080",
+        mail=MailConfig(mode="manual", otp="123456"),
+    )
+    try:
+        register_account(cfg)
+    except RuntimeError as exc:
+        assert "passwordless/send-otp failed: HTTP 429" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+
+
+def test_fetch_otp_imap_uid_path_and_sequence_fallback(monkeypatch):
+    raw_email = (
+        b"From: OpenAI <noreply@openai.com>\r\n"
+        b"To: demo@example.com\r\n"
+        b"Subject: Your OpenAI code is 864209\r\n"
+        b"Message-ID: <msg-864209>\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"Verification code 864209\r\n"
+    )
+
+    class FakeUidImap:
+        def __init__(self, host, port, timeout=15):
+            self.used_uid = False
+
+        def login(self, user, password):
+            return ("OK", [b"ok"])
+
+        def select(self, mailbox):
+            return ("OK", [b"1"])
+
+        def uid(self, command, *args):
+            if command == "SEARCH":
+                self.used_uid = True
+                return ("OK", [b"77"])
+            if command == "FETCH":
+                assert args[0] == b"77"
+                assert "BODY.PEEK" in args[1]
+                return ("OK", [(b"77 (UID 77 BODY[])", raw_email)])
+            return ("BAD", [])
+
+        def search(self, charset, criteria):
+            raise AssertionError("should not use sequence search")
+
+        def fetch(self, mid, spec):
+            raise AssertionError("should not use sequence fetch")
+
+        def logout(self):
+            return ("BYE", [])
+
+    class FakeSeqImap:
+        def __init__(self, host, port, timeout=15):
+            pass
+
+        def login(self, user, password):
+            return ("OK", [b"ok"])
+
+        def select(self, mailbox):
+            return ("OK", [b"1"])
+
+        def uid(self, command, *args):
+            if command == "SEARCH":
+                return ("OK", [b""])
+            return ("OK", [None])
+
+        def search(self, charset, criteria):
+            return ("OK", [b"1"])
+
+        def fetch(self, mid, spec):
+            return ("OK", [(b"1 (RFC822)", raw_email)])
+
+        def logout(self):
+            return ("BYE", [])
+
+    monkeypatch.setattr(account_factory.imaplib, "IMAP4_SSL", FakeUidImap)
+    cfg = MailConfig(
+        mode="imap", imap_host="imap.example.com", imap_user="demo@example.com",
+        imap_password="pw", recipient_contains="demo@example.com",
+        excluded_otps=("111111",), seen_message_ids=("msg-other",),
+    )
+    assert fetch_otp_imap(cfg, "demo@example.com", since_ts=time.time()) == "864209"
+
+    monkeypatch.setattr(account_factory.imaplib, "IMAP4_SSL", FakeSeqImap)
+    assert fetch_otp_imap(cfg, "demo@example.com", since_ts=time.time()) == "864209"

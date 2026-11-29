@@ -134,7 +134,7 @@ class AccountCreateBody(BaseModel):
     otp_api_method: str = Field(default="POST", max_length=8)
     otp_api_key: str = Field(default="", max_length=256)
     otp_provider: str = Field(default="generic", max_length=32)
-    otp_query_params: dict[str, str] | None = None
+    otp_query_params: dict[str, str] | None = Field(default=None, max_length=32)
     otp_keyword: str = Field(default="", max_length=128)
     otp_wait_ms: int = Field(default=0, ge=0, le=60000)
     excluded_otps: list[str] = Field(default_factory=list, max_length=32)

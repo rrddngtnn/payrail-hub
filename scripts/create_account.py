@@ -64,11 +64,22 @@ def main() -> int:
     if args.otp_query_json.strip():
         try:
             parsed = json.loads(args.otp_query_json)
-            if isinstance(parsed, dict):
-                query_params = {str(k): str(v) for k, v in parsed.items()}
         except json.JSONDecodeError as exc:
             print(f"ERROR: invalid --otp-query-json: {exc}", file=sys.stderr)
             return 1
+        if not isinstance(parsed, dict):
+            print("ERROR: --otp-query-json must be a JSON object", file=sys.stderr)
+            return 1
+        for key, val in parsed.items():
+            if val is None:
+                continue
+            if isinstance(val, bool):
+                query_params[str(key)] = "true" if val else "false"
+            else:
+                query_params[str(key)] = str(val)
+    if int(args.otp_wait_ms or 0) < 0:
+        print("ERROR: --otp-wait-ms must be non-negative", file=sys.stderr)
+        return 1
 
     mail = MailConfig(
         mode=args.otp_mode,
