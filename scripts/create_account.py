@@ -24,6 +24,25 @@ def main() -> int:
     parser.add_argument("--otp-api-url", default="")
     parser.add_argument("--otp-api-method", default="POST")
     parser.add_argument("--otp-api-key", default="")
+    parser.add_argument("--otp-provider", default="generic")
+    parser.add_argument("--otp-query-json", default="", help='JSON object of extra query params, e.g. {"after":"..."}')
+    parser.add_argument("--otp-keyword", default="")
+    parser.add_argument("--otp-wait-ms", type=int, default=0)
+    parser.add_argument("--exclude-otp", action="append", default=[])
+    parser.add_argument("--seen-message-id", action="append", default=[])
+    parser.add_argument("--baseline-code", default="")
+    parser.add_argument("--sender-contains", default="")
+    parser.add_argument("--recipient-contains", default="")
+    parser.add_argument("--otp-validate-flow", default="authorize_continue")
+    parser.add_argument("--document-navigation-id", default="")
+    parser.add_argument("--cookie-stable-id", default="")
+    parser.add_argument("--cookie-obi", default="")
+    parser.add_argument("--cookie-rg-context", default="")
+    parser.add_argument("--cookie-iss-context", default="")
+    parser.add_argument("--cf-clearance", default="")
+    parser.add_argument("--cf-bm", default="")
+    parser.add_argument("--cfuvid", default="")
+    parser.add_argument("--cflb", default="")
     parser.add_argument("--imap-host", default="")
     parser.add_argument("--imap-port", type=int, default=993)
     parser.add_argument("--imap-user", default="")
@@ -41,12 +60,31 @@ def main() -> int:
         print("ERROR: proxy is required (--proxy or PAYRAIL_PROXY)", file=sys.stderr)
         return 1
 
+    query_params: dict[str, str] = {}
+    if args.otp_query_json.strip():
+        try:
+            parsed = json.loads(args.otp_query_json)
+            if isinstance(parsed, dict):
+                query_params = {str(k): str(v) for k, v in parsed.items()}
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: invalid --otp-query-json: {exc}", file=sys.stderr)
+            return 1
+
     mail = MailConfig(
         mode=args.otp_mode,
         otp=args.otp,
         api_url=args.otp_api_url,
         api_method=args.otp_api_method,
         api_key=args.otp_api_key,
+        api_provider=args.otp_provider,
+        api_query_params=query_params,
+        api_keyword=args.otp_keyword,
+        api_wait_ms=int(args.otp_wait_ms or 0),
+        excluded_otps=tuple(x for x in args.exclude_otp if x),
+        seen_message_ids=tuple(x for x in args.seen_message_id if x),
+        baseline_code=args.baseline_code,
+        sender_contains=args.sender_contains,
+        recipient_contains=args.recipient_contains,
         imap_host=args.imap_host,
         imap_port=args.imap_port,
         imap_user=args.imap_user,
@@ -62,6 +100,16 @@ def main() -> int:
         mail=mail,
         name=args.name,
         birthdate=args.birthdate,
+        otp_validate_flow=args.otp_validate_flow,
+        document_navigation_id=args.document_navigation_id,
+        cookie_stable_id=args.cookie_stable_id,
+        cookie_obi=args.cookie_obi,
+        cookie_rg_context=args.cookie_rg_context,
+        cookie_iss_context=args.cookie_iss_context,
+        cf_clearance=args.cf_clearance,
+        cf_bm=args.cf_bm,
+        cfuvid=args.cfuvid,
+        cflb=args.cflb,
     )
 
     def on_step(name: str, status: str, detail: str) -> None:

@@ -25,6 +25,7 @@ Implementation:
 
 Public API:
   - `get_sentinel_token_via_quickjs(session, device_id, *, flow=..., ...) -> str | None`
+  - `get_sentinel_context_via_quickjs(session, device_id, *, flow=..., ...) -> dict`
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import urllib.request
 import uuid
 from pathlib import Path
@@ -46,8 +48,78 @@ DEFAULT_SENTINEL_VERSION = "20260810913b"
 SENTINEL_FRAME_URL = "https://sentinel.openai.com/backend-api/sentinel/frame.html"
 _SENTINEL_VERSION_RE = re.compile(r"/sentinel/([0-9a-f]{8,20})/sdk\.js")
 _CACHED_SENTINEL_VERSION: Optional[str] = None
+_INTERNAL_OAI_SC_KEY = "_sentinel_oai_sc"
+_OAI_SC_COOKIE_RE = re.compile(r'(?:^|[,;\s])oai-sc="?(?P<val>[^";,\r\n\s]+)"?')
+_THREAD_STATE = threading.local()
 
 SENTINEL_REQ_URL = "https://sentinel.openai.com/backend-api/sentinel/req"
+
+
+def _set_last_oai_sc(value: str) -> None:
+    _THREAD_STATE.last_oai_sc = str(value or "").strip()
+
+
+def _get_last_oai_sc() -> str:
+    return str(getattr(_THREAD_STATE, "last_oai_sc", "") or "").strip()
+
+
+def _extract_oai_sc_from_response(resp: Any) -> str:
+    """Extract `oai-sc` cookie value from Set-Cookie response headers or response cookies."""
+    headers = getattr(resp, "headers", None)
+    cookie_headers: list[str] = []
+    if headers is not None:
+        if hasattr(headers, "get_list"):
+            try:
+                for item in headers.get_list("set-cookie") or []:
+                    if item:
+                        cookie_headers.append(str(item))
+            except Exception:
+                pass
+        if not cookie_headers and hasattr(headers, "multi_items"):
+            try:
+                for k, v in headers.multi_items():
+                    if str(k).lower() == "set-cookie" and v:
+                        cookie_headers.append(str(v))
+            except Exception:
+                pass
+        if not cookie_headers and hasattr(headers, "items"):
+            try:
+                for k, v in headers.items():
+                    if str(k).lower() == "set-cookie" and v:
+                        if isinstance(v, (list, tuple)):
+                            cookie_headers.extend(str(item) for item in v if item)
+                        else:
+                            cookie_headers.append(str(v))
+            except Exception:
+                pass
+
+    found = ""
+    for raw in cookie_headers:
+        for match in _OAI_SC_COOKIE_RE.finditer(raw):
+            val = (match.group("val") or "").strip()
+            if val:
+                found = val
+    if found:
+        return found
+
+    cookies = getattr(resp, "cookies", None)
+    if cookies is not None:
+        if hasattr(cookies, "get"):
+            try:
+                val = cookies.get("oai-sc")
+                if val:
+                    return str(val).strip()
+            except Exception:
+                pass
+        try:
+            for cookie in cookies:
+                if getattr(cookie, "name", "") == "oai-sc":
+                    val = str(getattr(cookie, "value", "") or "").strip()
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return ""
 
 
 def __getattr__(name: str) -> str:
@@ -481,6 +553,9 @@ def _fetch_sentinel_challenge(
     payload = resp.json()
     if not isinstance(payload, dict):
         raise RuntimeError("Sentinel challenge response is not a JSON object")
+    oai_sc = _extract_oai_sc_from_response(resp)
+    if oai_sc:
+        payload[_INTERNAL_OAI_SC_KEY] = oai_sc
     return payload
 
 
@@ -541,6 +616,7 @@ def get_sentinel_token_via_quickjs(
     Caller is expected to fall back to pure-Python sentinel on None.
     """
     log = log or (lambda m: logger.info(m))
+    _set_last_oai_sc("")
     quickjs_script = _quickjs_script_path()
     if not quickjs_script.exists():
         log(f"Sentinel QuickJS script not found: {quickjs_script}")
@@ -584,9 +660,12 @@ def get_sentinel_token_via_quickjs(
             log("Sentinel QuickJS failed: requirements did not return request_p")
             return None
 
-        challenge = _fetch_sentinel_challenge(
+        raw_challenge = _fetch_sentinel_challenge(
             session, device_id=did, flow=flow, request_p=request_p, timeout_ms=timeout_ms, version=ver,
         )
+        challenge = dict(raw_challenge)
+        oai_sc = str(challenge.pop(_INTERNAL_OAI_SC_KEY, "") or "").strip()
+        _set_last_oai_sc(oai_sc)
         c_value = str(challenge.get("token") or "").strip()
         if not c_value:
             log("Sentinel QuickJS failed: challenge token is empty")
@@ -706,3 +785,62 @@ def get_sentinel_so_token_via_quickjs(
     except Exception as e:
         log(f"Sentinel SO QuickJS exception: {e}")
         return None
+
+
+def get_sentinel_context_via_quickjs(
+    session: Any,
+    device_id: str,
+    *,
+    flow: str = "authorize_continue",
+    timeout_ms: int = 45000,
+    log: Optional[Callable[[str], None]] = None,
+    page_url: str = "",
+    proxy: str = "",
+    user_agent: str = "",
+    language: str = "",
+    languages: Optional[list[str]] = None,
+    accept_language: str = "",
+    include_so_token: bool = True,
+) -> dict[str, Any]:
+    """Generate primary Sentinel token, optional secondary SO token, and captured `oai-sc` cookie.
+
+    Returns a dict containing at least `token`, `so_token`, `oai_sc`, `flow`, and `page_url`.
+    """
+    resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
+    _set_last_oai_sc("")
+    token = get_sentinel_token_via_quickjs(
+        session,
+        device_id,
+        flow=flow,
+        timeout_ms=timeout_ms,
+        log=log,
+        page_url=resolved_page_url,
+        proxy=proxy,
+        user_agent=user_agent,
+        language=language,
+        languages=languages,
+        accept_language=accept_language,
+    )
+    oai_sc = _get_last_oai_sc()
+    so_token: Optional[str] = None
+    if include_so_token and token:
+        so_token = get_sentinel_so_token_via_quickjs(
+            session,
+            device_id,
+            flow=flow,
+            timeout_ms=min(timeout_ms, 30000),
+            log=log,
+            page_url=resolved_page_url,
+            proxy=proxy,
+            user_agent=user_agent,
+            language=language,
+            languages=languages,
+            accept_language=accept_language,
+        )
+    return {
+        "token": token,
+        "so_token": so_token,
+        "oai_sc": oai_sc,
+        "flow": flow,
+        "page_url": resolved_page_url,
+    }

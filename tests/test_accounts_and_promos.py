@@ -450,3 +450,195 @@ def test_quoted_jwt_and_precheck_token_normalization():
     quoted = json.dumps(token)
     assert normalize_access_token(quoted) == token
     assert _extract_token_and_hint_email(quoted) == (token, "")
+
+
+# ---------------------------------------------------------------------------
+# signup request context + OTP normalization
+# ---------------------------------------------------------------------------
+
+
+def test_find_code_ignores_metadata_and_excluded_values():
+    payload = {
+        "success": True,
+        "code": "482910",
+        "id": "739104",
+        "timestamp": "123456",
+        "nested": {"verificationCode": "654321", "received_at": "998877"},
+    }
+    assert account_factory._find_code(payload) == "482910"
+    assert account_factory._find_code(payload, excluded=("482910",)) == "654321"
+    assert account_factory._find_code(payload, baseline="482910") == "654321"
+    assert account_factory._find_code({"status_code": 123456, "id": "999999"}) == ""
+
+
+def test_fetch_otp_api_provider_params_and_sidecar_shape(monkeypatch):
+    calls: list[dict] = []
+
+    class FakeApiSession:
+        def get(self, url, headers=None, params=None, timeout=15):
+            calls.append({"url": url, "params": dict(params or {}), "headers": dict(headers or {})})
+            return SimpleNamespace(
+                status_code=200,
+                text=json.dumps({
+                    "success": True,
+                    "email": "demo@example.com",
+                    "code": "135790",
+                    "received_at": 1795000000,
+                    "message_id": "999999",
+                }),
+            )
+
+        def post(self, url, headers=None, data=None, timeout=15):
+            raise AssertionError("provider mode should use GET")
+
+        def close(self):
+            pass
+
+    import curl_cffi.requests as curl_requests
+
+    monkeypatch.setattr(curl_requests, "Session", lambda *a, **kw: FakeApiSession())
+    cfg = MailConfig(
+        mode="api",
+        api_url="https://mail.local/api/v1/mailboxes/demo@example.com/code",
+        api_method="GET",
+        api_provider="icloud_sidecar",
+        api_key="secret",
+        api_keyword="OpenAI",
+        api_wait_ms=12000,
+        api_query_params={"peek": "true"},
+        excluded_otps=("111111",),
+    )
+    assert fetch_otp_api(cfg, "demo@example.com", since_ts=1794999000) == "135790"
+    assert calls[0]["params"]["after"] == 1794999000
+    assert calls[0]["params"]["keyword"] == "OpenAI"
+    assert calls[0]["params"]["wait_ms"] == 12000
+    assert calls[0]["params"]["peek"] == "true"
+    assert calls[0]["headers"]["Authorization"] == "Bearer secret"
+
+
+def test_sentinel_context_exposes_token_so_and_oai_sc(monkeypatch):
+    captured: dict = {}
+
+    def fake_context(session, device_id, **kwargs):
+        captured.update(kwargs)
+        return {
+            "token": '{"p":"primary"}',
+            "so_token": '{"so":"secondary"}',
+            "oai_sc": "sc_cookie_value",
+            "flow": kwargs.get("flow", ""),
+            "page_url": kwargs.get("page_url", ""),
+        }
+
+    import sentinel_quickjs
+
+    monkeypatch.setattr(sentinel_quickjs, "get_sentinel_context_via_quickjs", fake_context, raising=False)
+    ctx = account_factory._sentinel_context(
+        object(), "did-ctx", "oauth_create_account", "http://proxy.local:8080",
+        user_agent="Mozilla/5.0 Chrome/136", accept_language="en-ID,id;q=0.9",
+        page_url="https://auth.openai.com/",
+    )
+    assert ctx["oai_sc"] == "sc_cookie_value"
+    assert ctx["headers"]["OpenAI-Sentinel-Token"] == '{"p":"primary"}'
+    assert ctx["headers"]["OpenAI-Sentinel-SO-Token"] == '{"so":"secondary"}'
+    assert captured["flow"] == "oauth_create_account"
+    assert captured["user_agent"] == "Mozilla/5.0 Chrome/136"
+
+
+def test_passwordless_lane_and_auth_headers(monkeypatch):
+    expected_token = _valid_jwt(email="pwless@example.com", account_id="acct_pwless_01")
+    recorded: list[tuple[str, str, dict]] = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, json_data=None, text="", headers=None, url=""):
+            self.status_code = status_code
+            self._json_data = json_data
+            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            if self._json_data is not None:
+                return self._json_data
+            return json.loads(self.text or "{}")
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"}
+
+        def get(self, url, headers=None, proxies=None, timeout=20, allow_redirects=True):
+            if url.endswith("/auth/login"):
+                return FakeResp(200, text="ok", url=url)
+            if url.endswith("/api/auth/csrf"):
+                return FakeResp(200, json_data={"csrfToken": "csrf_pwless"}, url=url)
+            if "authorize" in url:
+                return FakeResp(200, text="otp step", url="https://auth.openai.com/create-account/check-email")
+            if url.endswith("/api/auth/session"):
+                return FakeResp(200, json_data={"accessToken": expected_token, "sessionToken": "sess_pwless"}, url=url)
+            return FakeResp(200, text="ok", url=url)
+
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
+            recorded.append((url, "POST", {"headers": dict(headers or {}), "json": json, "data": data}))
+            if url.endswith("/api/auth/signin/openai"):
+                return FakeResp(200, json_data={"url": "https://auth.openai.com/oauth/authorize?state=st_pw"}, url=url)
+            if url.endswith("/api/accounts/passwordless/send-otp"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/email-otp/validate"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/create_account"):
+                return FakeResp(200, json_data={"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=cb_pw"}, url=url)
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self):
+            pass
+
+    import curl_cffi.requests as curl_requests
+
+    monkeypatch.setattr(curl_requests, "Session", FakeSession)
+    monkeypatch.setattr(account_factory, "_sentinel", lambda *a, **kw: {
+        "OpenAI-Sentinel-Token": '{"p":"x"}',
+        "OpenAI-Sentinel-SO-Token": '{"so":"y"}',
+    })
+    monkeypatch.setattr(account_factory, "wait_for_otp", lambda *a, **kw: "246810")
+
+    cfg = RegistrationConfig(
+        email="pwless@example.com", password="", proxy="http://proxy.local:8080",
+        mail=MailConfig(mode="manual", otp="246810"),
+    )
+    out = register_account(cfg)
+    assert out["success"] is True
+    send_call = [c for c in recorded if c[0].endswith("/api/accounts/passwordless/send-otp")][0]
+    assert send_call[2]["data"] == b""
+    assert send_call[2]["json"] is None
+    assert "oai-device-id" not in send_call[2]["headers"]
+    assert "x-access-flow-invocation-id" in send_call[2]["headers"]
+    assert "x-openai-document-navigation-id" in send_call[2]["headers"]
+    assert "x-datadog-trace-id" in send_call[2]["headers"]
+    assert "traceparent" in send_call[2]["headers"]
+    create_call = [c for c in recorded if c[0].endswith("/api/accounts/create_account")][0]
+    assert create_call[2]["headers"]["OpenAI-Sentinel-SO-Token"] == '{"so":"y"}'
+
+
+def test_account_create_body_new_optional_fields():
+    from api_python.main import AccountCreateBody
+
+    body = AccountCreateBody(
+        access_token="x" * 32,
+        email="demo@example.com",
+        otp_provider="icloud_sidecar",
+        otp_query_params={"peek": "true"},
+        otp_keyword="OpenAI",
+        otp_wait_ms=12000,
+        excluded_otps=("111111",),
+        seen_message_ids=("m1",),
+        baseline_code="222222",
+        sender_contains="openai.com",
+        recipient_contains="demo@example.com",
+        otp_validate_flow="email_otp_validate",
+        document_navigation_id="nav_1",
+        cookie_stable_id="stable_1",
+        cf_clearance="cf_1",
+    )
+    assert body.otp_provider == "icloud_sidecar"
+    assert body.otp_query_params == {"peek": "true"}
+    assert body.excluded_otps == ["111111"]
+    assert body.cookie_stable_id == "stable_1"

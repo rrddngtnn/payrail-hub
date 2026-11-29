@@ -133,6 +133,25 @@ class AccountCreateBody(BaseModel):
     otp_api_url: str = Field(default="", max_length=512)
     otp_api_method: str = Field(default="POST", max_length=8)
     otp_api_key: str = Field(default="", max_length=256)
+    otp_provider: str = Field(default="generic", max_length=32)
+    otp_query_params: dict[str, str] | None = None
+    otp_keyword: str = Field(default="", max_length=128)
+    otp_wait_ms: int = Field(default=0, ge=0, le=60000)
+    excluded_otps: list[str] = Field(default_factory=list, max_length=32)
+    seen_message_ids: list[str] = Field(default_factory=list, max_length=64)
+    baseline_code: str = Field(default="", max_length=16)
+    sender_contains: str = Field(default="", max_length=128)
+    recipient_contains: str = Field(default="", max_length=128)
+    otp_validate_flow: str = Field(default="authorize_continue", max_length=48)
+    document_navigation_id: str = Field(default="", max_length=256)
+    cookie_stable_id: str = Field(default="", max_length=256)
+    cookie_obi: str = Field(default="", max_length=256)
+    cookie_rg_context: str = Field(default="", max_length=256)
+    cookie_iss_context: str = Field(default="", max_length=256)
+    cf_clearance: str = Field(default="", max_length=2048)
+    cf_bm: str = Field(default="", max_length=2048)
+    cfuvid: str = Field(default="", max_length=2048)
+    cflb: str = Field(default="", max_length=2048)
     imap_host: str = Field(default="", max_length=256)
     imap_port: int = Field(default=993, ge=1, le=65535)
     imap_user: str = Field(default="", max_length=320)
@@ -393,6 +412,15 @@ async def account_create(request: Request, body: AccountCreateBody):
         api_url=body.otp_api_url.strip(),
         api_method=body.otp_api_method.strip().upper() or "POST",
         api_key=body.otp_api_key.strip(),
+        api_provider=body.otp_provider.strip().lower() or "generic",
+        api_query_params=dict(body.otp_query_params or {}),
+        api_keyword=body.otp_keyword.strip(),
+        api_wait_ms=int(body.otp_wait_ms or 0),
+        excluded_otps=tuple(str(x).strip() for x in (body.excluded_otps or []) if str(x).strip()),
+        seen_message_ids=tuple(str(x).strip() for x in (body.seen_message_ids or []) if str(x).strip()),
+        baseline_code=body.baseline_code.strip(),
+        sender_contains=body.sender_contains.strip(),
+        recipient_contains=body.recipient_contains.strip(),
         imap_host=body.imap_host.strip(),
         imap_port=body.imap_port,
         imap_user=body.imap_user.strip(),
@@ -408,6 +436,16 @@ async def account_create(request: Request, body: AccountCreateBody):
         mail=mail,
         name=body.name.strip(),
         birthdate=body.birthdate.strip() or "1994-05-20",
+        otp_validate_flow=body.otp_validate_flow.strip() or "authorize_continue",
+        document_navigation_id=body.document_navigation_id.strip(),
+        cookie_stable_id=body.cookie_stable_id.strip(),
+        cookie_obi=body.cookie_obi.strip(),
+        cookie_rg_context=body.cookie_rg_context.strip(),
+        cookie_iss_context=body.cookie_iss_context.strip(),
+        cf_clearance=body.cf_clearance.strip(),
+        cf_bm=body.cf_bm.strip(),
+        cfuvid=body.cfuvid.strip(),
+        cflb=body.cflb.strip(),
     )
     try:
         result = await asyncio.to_thread(register_account, cfg)
