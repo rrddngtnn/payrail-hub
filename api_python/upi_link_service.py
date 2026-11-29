@@ -72,6 +72,53 @@ def _normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
     return opts
 
 
+_OPTIONAL_CHECKOUT_BODY_KEYS = (
+    'checkout_source',
+    'purchase_attempt_id',
+    'supports_saved_payment_link',
+    'checkout_appearance',
+    'team_plan_data',
+)
+
+
+def _apply_optional_checkout_fields(checkout_body: dict[str, Any], options: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(options, dict):
+        return checkout_body
+    for key in _OPTIONAL_CHECKOUT_BODY_KEYS:
+        if key not in options:
+            continue
+        val = options.get(key)
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            checkout_body[key] = val
+        elif isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned:
+                checkout_body[key] = cleaned
+        elif isinstance(val, (dict, list)):
+            if val:
+                checkout_body[key] = val
+        else:
+            checkout_body[key] = val
+    return checkout_body
+
+
+def _resolve_sessionshift_bridge(options: dict[str, Any] | None) -> str:
+    if not isinstance(options, dict):
+        return ''
+    for key in ('x-sessionshift-bridge', 'X-SessionShift-Bridge', 'x_sessionshift_bridge', 'sessionshift_bridge', 'sessionshiftBridge'):
+        val = options.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    hdrs = options.get('headers')
+    if isinstance(hdrs, dict):
+        for k, v in hdrs.items():
+            if str(k or '').strip().lower() == 'x-sessionshift-bridge' and isinstance(v, str) and v.strip():
+                return v.strip()
+    return ''
+
+
 def _resolve_positive_int(raw: Any, default: int, *, minimum: int = 1, maximum: int = 50) -> int:
     if raw is not None and str(raw).strip() != '':
         try:
@@ -1046,11 +1093,15 @@ def _merged_cookie_header(client: Any, extra_cookie: str='') -> str:
                 cookies_map[k] = v.strip()
     return '; '.join(f'{k}={v}' for k, v in cookies_map.items())
 
-def _chatgpt_headers(client: UpiHttpClient, token: str, *, promotion: bool=False, session_id: str='', cookie_header: str='') -> dict[str, str]:
+def _chatgpt_headers(client: UpiHttpClient, token: str, *, promotion: bool=False, session_id: str='', cookie_header: str='', sessionshift_bridge: str='') -> dict[str, str]:
     accept_language = client.accept_language
     browser_locale = client.locale
     oai_sid = str(session_id or getattr(client, 'oai_session_id', '') or str(uuid.uuid4()))
-    return {'user-agent': client.ua, 'accept': '*/*', 'accept-language': accept_language, 'authorization': f'Bearer {token}', 'origin': 'https://chatgpt.com', 'referer': 'https://chatgpt.com/', 'content-type': 'application/json', 'oai-device-id': client.device_id, 'oai-language': browser_locale, 'oai-session-id': oai_sid, 'oai-client-version': CHATGPT_CLIENT_VERSION, 'oai-client-build-number': CHATGPT_CLIENT_BUILD, 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform, 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-origin', 'cookie': _merged_cookie_header(client, cookie_header)}
+    hdrs = {'user-agent': client.ua, 'accept': '*/*', 'accept-language': accept_language, 'authorization': f'Bearer {token}', 'origin': 'https://chatgpt.com', 'referer': 'https://chatgpt.com/', 'content-type': 'application/json', 'oai-device-id': client.device_id, 'oai-language': browser_locale, 'oai-session-id': oai_sid, 'oai-client-version': CHATGPT_CLIENT_VERSION, 'oai-client-build-number': CHATGPT_CLIENT_BUILD, 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform, 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-origin', 'cookie': _merged_cookie_header(client, cookie_header)}
+    bridge = str(sessionshift_bridge or '').strip()
+    if bridge:
+        hdrs['x-sessionshift-bridge'] = bridge
+    return hdrs
 
 def _spawn_region_client(base_proxy: str, region: str, *, fresh_sid: bool=False, promotion: bool=False, accept_language: str='', locale: str='', override_proxy: str='', spec: Any=None) -> UpiHttpClient:
     eff_region = str(region or (getattr(spec, 'country', '') if spec is not None else '') or '').strip().upper()
@@ -1177,7 +1228,66 @@ def _first_string(data: Any, keys: list[str]) -> str:
             return val.strip()
     return ''
 
+def _coerce_minor_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_minor_units_amount(payload: Any, *, _depth: int = 0) -> int | None:
+    if not isinstance(payload, dict) or _depth > 6:
+        return None
+    paths = (
+        ('checkout_state', 'total', 'total', 'minorUnitsAmount'),
+        ('checkout_state', 'total', 'total', 'minor_units_amount'),
+        ('checkout_state', 'total', 'due', 'minorUnitsAmount'),
+        ('checkout_state', 'total', 'due', 'minor_units_amount'),
+        ('checkout_state', 'total', 'due_today', 'minorUnitsAmount'),
+        ('checkout_state', 'total', 'minorUnitsAmount'),
+        ('checkout_state', 'total', 'minor_units_amount'),
+        ('checkout_state', 'due_today', 'minorUnitsAmount'),
+        ('checkout_state', 'total_due', 'minorUnitsAmount'),
+        ('checkout_state', 'amount_due', 'minorUnitsAmount'),
+        ('checkout_state', 'minorUnitsAmount'),
+        ('checkout_state', 'minor_units_amount'),
+        ('total', 'total', 'minorUnitsAmount'),
+        ('total', 'total', 'minor_units_amount'),
+        ('total', 'due', 'minorUnitsAmount'),
+        ('total', 'due', 'minor_units_amount'),
+        ('total', 'minorUnitsAmount'),
+        ('total', 'minor_units_amount'),
+        ('due_today', 'minorUnitsAmount'),
+        ('total_due', 'minorUnitsAmount'),
+        ('amount_due', 'minorUnitsAmount'),
+        ('minorUnitsAmount',),
+        ('minor_units_amount',),
+    )
+    for path in paths:
+        cur: Any = payload
+        for key in path:
+            if not isinstance(cur, dict) or key not in cur:
+                cur = None
+                break
+            cur = cur.get(key)
+        parsed = _coerce_minor_int(cur)
+        if parsed is not None:
+            return parsed
+    for wrapper_key in ('checkout_state', 'checkout', 'checkout_session', 'session', 'data', 'result', 'summary', 'totals', 'pricing'):
+        sub = payload.get(wrapper_key)
+        if isinstance(sub, dict):
+            found = _extract_minor_units_amount(sub, _depth=_depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
 def _expected_amount(payload: dict) -> int:
+    minor = _extract_minor_units_amount(payload)
+    if minor is not None:
+        return minor
     due = payload.get('total_summary', {}).get('due') if isinstance(payload.get('total_summary'), dict) else None
     if due is not None:
         try:
@@ -1603,8 +1713,9 @@ def _oaics_headers(
     attestation: str = '',
     account_id: str = '',
     with_sentinel: bool = True,
+    sessionshift_bridge: str = '',
 ) -> dict[str, str]:
-    hdrs = _target_headers(_chatgpt_headers(client, token), path, referer)
+    hdrs = _target_headers(_chatgpt_headers(client, token, sessionshift_bridge=sessionshift_bridge), path, referer)
     if with_sentinel:
         hdrs.update(_sentinel_checkout_headers(client, page_url=referer))
     if attestation:
@@ -1617,6 +1728,9 @@ def _oaics_headers(
 def _oaics_amount_minor(payload: dict[str, Any] | None) -> int | None:
     if not isinstance(payload, dict):
         return None
+    minor = _extract_minor_units_amount(payload)
+    if minor is not None:
+        return minor
     expected_amount_minor, _ = _import_oaics_runtime()
     amt = expected_amount_minor(payload)
     if amt is not None:
@@ -1702,10 +1816,14 @@ def _fetch_oaics_state(
     *,
     attestation: str = '',
     account_id: str = '',
+    sessionshift_bridge: str = '',
 ) -> dict[str, Any]:
     path = f'/backend-api/payments/checkout/{processor_entity}/{cs_id}'
     referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
-    hdrs = _oaics_headers(client, token, path, referer, attestation=attestation, account_id=account_id)
+    hdrs = _oaics_headers(
+        client, token, path, referer,
+        attestation=attestation, account_id=account_id, sessionshift_bridge=sessionshift_bridge,
+    )
     st, text, _ = client.request('GET', f'https://chatgpt.com{path}', headers=hdrs, proxy=proxy)
     return _json_or_error(st, text, 'oaics state')
 
@@ -1723,6 +1841,7 @@ def _oaics_submit_taxes(
     email: str,
     attestation: str = '',
     account_id: str = '',
+    sessionshift_bridge: str = '',
 ) -> dict[str, Any]:
     taxes_body = {
         'checkout_session_id': cs_id,
@@ -1742,7 +1861,7 @@ def _oaics_submit_taxes(
     }
     hdrs = _oaics_headers(
         client, token, '/backend-api/payments/checkout/taxes', referer,
-        attestation=attestation, account_id=account_id,
+        attestation=attestation, account_id=account_id, sessionshift_bridge=sessionshift_bridge,
     )
     st, text, _ = client.request(
         'POST', 'https://chatgpt.com/backend-api/payments/checkout/taxes',
@@ -1875,10 +1994,11 @@ def _oaics_confirm_checkout(
     spec: Any,
     attestation: str = '',
     account_id: str = '',
+    sessionshift_bridge: str = '',
 ) -> tuple[dict[str, Any], str]:
     hdrs = _oaics_headers(
         client, token, '/backend-api/payments/checkout/confirm', referer,
-        attestation=attestation, account_id=account_id,
+        attestation=attestation, account_id=account_id, sessionshift_bridge=sessionshift_bridge,
     )
     body = {
         'checkout_session_id': cs_id,
@@ -1913,9 +2033,12 @@ def _run_oaics_elements_path(
     account_id: str = '',
     stripe_version: str = '',
     job_id: str = '',
+    sessionshift_bridge: str = '',
+    checkout_amount: int | None = None,
 ) -> dict[str, Any]:
     _, extract_redirect_candidate = _import_oaics_runtime()
     eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, opts)
+    eff_bridge = str(sessionshift_bridge or '').strip() or _resolve_sessionshift_bridge(opts)
     customer_secret = _first_string(state, ['customer_session_client_secret'])
     pk = _first_string(state, ['publishable_key']) or stripe_pk
     if not customer_secret:
@@ -1924,6 +2047,8 @@ def _run_oaics_elements_path(
         raise RuntimeError('oaics-a state missing publishable_key')
 
     state_amount = _oaics_amount_minor(state)
+    if state_amount is None:
+        state_amount = checkout_amount
     if opts.get('expected_amount') is not None and str(opts.get('expected_amount')).strip() != '':
         amount = int(opts['expected_amount'])
     else:
@@ -1940,6 +2065,7 @@ def _run_oaics_elements_path(
     taxes_data = _oaics_submit_taxes(
         client, token, cs_id, processor_entity, referer, checkout_proxy,
         spec=spec, billing=billing, email=email, attestation=attestation, account_id=account_id,
+        sessionshift_bridge=eff_bridge,
     )
     tax_amount = _oaics_amount_minor(taxes_data)
     if tax_amount is not None:
@@ -1971,7 +2097,7 @@ def _run_oaics_elements_path(
 
     confirmed, confirm_text = _oaics_confirm_checkout(
         client, token, cs_id, processor_entity, ctoken_id, return_url, amount, referer, checkout_proxy,
-        spec=spec, attestation=attestation, account_id=account_id,
+        spec=spec, attestation=attestation, account_id=account_id, sessionshift_bridge=eff_bridge,
     )
     confirm_due = _oaics_amount_minor(confirmed)
     if amount_max is not None and confirm_due is not None and confirm_due > amount_max:
@@ -2009,15 +2135,29 @@ def _run_oaics_custom_method_path(
     opts: dict[str, Any],
     attestation: str = '',
     account_id: str = '',
+    sessionshift_bridge: str = '',
+    checkout_amount: int | None = None,
+    checkout_minor: int | None = None,
 ) -> dict[str, Any]:
     _, extract_redirect_candidate = _import_oaics_runtime()
+    eff_bridge = str(sessionshift_bridge or '').strip() or _resolve_sessionshift_bridge(opts)
     custom_method_id = _resolve_oaics_cpmt_id(spec, opts, state)
+    state_minor = _extract_minor_units_amount(state)
+    state_amt = _oaics_amount_minor(state)
+    if state_amt is None:
+        state_amt = checkout_amount
+    authoritative_minor = state_minor if state_minor is not None else checkout_minor
+    amount_max = spec.resolve_amount_max()
+    policy_check_amt = authoritative_minor if authoritative_minor is not None else state_amt
+    if amount_max is not None and policy_check_amt is not None and policy_check_amt > amount_max:
+        raise RuntimeError(f'{spec.rail_id} oaics-b amount policy failed: amount={policy_check_amt}')
     if opts.get('expected_amount') is not None and str(opts.get('expected_amount')).strip() != '':
         expected_oaics_amount = int(opts['expected_amount'])
+    elif authoritative_minor is not None:
+        expected_oaics_amount = authoritative_minor
     elif spec.resolve_promo_campaign():
         expected_oaics_amount = 0
     else:
-        state_amt = _oaics_amount_minor(state)
         expected_oaics_amount = state_amt if state_amt is not None else 0
     start_body = {
         'checkout_session_id': cs_id,
@@ -2032,7 +2172,7 @@ def _run_oaics_custom_method_path(
     referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
     start_headers = _oaics_headers(
         client, token, '/backend-api/payments/checkout/custom_payment_method/start', referer,
-        attestation=attestation, account_id=account_id,
+        attestation=attestation, account_id=account_id, sessionshift_bridge=eff_bridge,
     )
     st, text, _ = client.request(
         'POST',
@@ -2043,7 +2183,6 @@ def _run_oaics_custom_method_path(
     )
     started = _json_or_error(st, text, 'oaics-b custom_payment_method/start')
     oaics_due = _oaics_amount_minor(started)
-    amount_max = spec.resolve_amount_max()
     if amount_max is not None and oaics_due is not None and oaics_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-b amount policy failed: amount={oaics_due}')
     raw_redirect = _extract_redirect_url(started, spec) or extract_redirect_candidate(started, spec)
@@ -2080,13 +2219,17 @@ def _run_oaics_flow(
     account_id: str = '',
     stripe_version: str = '',
     job_id: str = '',
+    sessionshift_bridge: str = '',
+    checkout_amount: int | None = None,
+    checkout_minor: int | None = None,
 ) -> dict[str, Any]:
+    eff_bridge = str(sessionshift_bridge or '').strip() or _resolve_sessionshift_bridge(opts)
     state: dict[str, Any] | None = None
     state_err = ''
     try:
         state = _fetch_oaics_state(
             client, token, cs_id, processor_entity, checkout_proxy,
-            attestation=attestation, account_id=account_id,
+            attestation=attestation, account_id=account_id, sessionshift_bridge=eff_bridge,
         )
         step('oaics state', 'ok', f"keys={','.join(list(state.keys())[:8])}")
     except Exception as exc:
@@ -2106,6 +2249,7 @@ def _run_oaics_flow(
                 state or {}, step, steps,
                 spec=spec, opts=opts, attestation=attestation, account_id=account_id,
                 stripe_version=stripe_version, job_id=job_id,
+                sessionshift_bridge=eff_bridge, checkout_amount=checkout_amount,
             )
         except Exception as oaics_a_exc:
             step('oaics-a fallback', 'warn', f'oaics-a failed ({str(oaics_a_exc)[:160]}); retrying via oaics-b')
@@ -2114,6 +2258,8 @@ def _run_oaics_flow(
                     client, token, cs_id, processor_entity, checkout_proxy,
                     state, step, steps,
                     spec=spec, opts=opts, attestation=attestation, account_id=account_id,
+                    sessionshift_bridge=eff_bridge, checkout_amount=checkout_amount,
+                    checkout_minor=checkout_minor,
                 )
             except Exception as oaics_b_exc:
                 raise RuntimeError(
@@ -2125,6 +2271,8 @@ def _run_oaics_flow(
             client, token, cs_id, processor_entity, checkout_proxy,
             state, step, steps,
             spec=spec, opts=opts, attestation=attestation, account_id=account_id,
+            sessionshift_bridge=eff_bridge, checkout_amount=checkout_amount,
+            checkout_minor=checkout_minor,
         )
     except Exception as oaics_b_exc:
         if state_err:
@@ -2146,15 +2294,17 @@ def _run_upi_attempt(
 ) -> dict[str, Any]:
     opts = _normalize_options(options)
     stripe_version = _resolve_stripe_version(spec, opts)
+    sessionshift_bridge = _resolve_sessionshift_bridge(opts)
     india_base = client.base_proxy
     checkout_proxy = proxy_for_region(india_base, spec.country) or india_base
-    headers = _chatgpt_headers(client, token)
+    headers = _chatgpt_headers(client, token, sessionshift_bridge=sessionshift_bridge)
     step('browser fingerprint', 'ok', f'{spec.country} chrome TLS={client.impersonate}; ua=Chrome/{client.chrome_full}; locale={client.locale}; did={client.device_id[:8]}')
     _human_pause('short')
     checkout_body = spec.checkout_body(
         plan_name=str(opts.get('plan_name') or '').strip() or None,
         ui_mode=str(opts.get('checkout_ui_mode') or '').strip(),
     )
+    _apply_optional_checkout_fields(checkout_body, opts)
     ch = dict(headers)
     ch['x-openai-target-path'] = '/backend-api/payments/checkout'
     ch['x-openai-target-route'] = '/backend-api/payments/checkout'
@@ -2190,6 +2340,8 @@ def _run_upi_attempt(
     status, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout', headers=ch, json_body=checkout_body, proxy=checkout_proxy)
     headers['cookie'] = _merged_cookie_header(client)
     checkout = _json_or_error(status, text, 'checkout create')
+    checkout_minor = _extract_minor_units_amount(checkout)
+    checkout_amount = _oaics_amount_minor(checkout)
     cs_id = _first_string(checkout, ['checkout_session_id', 'session_id', 'id'])
     if not cs_id or not (cs_id.startswith('cs_') or cs_id.startswith('oaics_')):
         raise RuntimeError(f'checkout missing cs_id: {text[:200]}')
@@ -2206,6 +2358,9 @@ def _run_upi_attempt(
             account_id=account_id,
             stripe_version=stripe_version,
             job_id=job_id,
+            sessionshift_bridge=sessionshift_bridge,
+            checkout_amount=checkout_amount,
+            checkout_minor=checkout_minor,
         )
 
     _human_pause('med')
@@ -2239,7 +2394,7 @@ def _run_upi_attempt(
         promo_override = str(opts.get('promotion_proxy') or '').strip()
         vn_client = _spawn_region_client(india_base, promo_region, promotion=True, override_proxy=promo_override, spec=spec)
         promotion_proxy = vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region, override_proxy=promo_override, spec=spec)
-        promo_headers = _chatgpt_headers(vn_client, token, promotion=True)
+        promo_headers = _chatgpt_headers(vn_client, token, promotion=True, sessionshift_bridge=sessionshift_bridge)
         step(f'{promo_region} promo fingerprint', 'ok', f'{promo_region} chrome TLS={vn_client.impersonate}; locale={vn_client.locale}; did={vn_client.device_id[:8]}; proxy={_mask_proxy_summary(promotion_proxy)}')
         _human_pause('short')
         referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
@@ -2290,9 +2445,10 @@ def _run_upi_india_phase(
 ) -> dict[str, Any]:
     opts = _normalize_options(options)
     eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, opts)
+    sessionshift_bridge = _resolve_sessionshift_bridge(opts)
     provider_proxy = client.base_proxy or proxy_for_region(india_base, spec.country) or india_base
     approve_proxy = proxy_for_region(india_base, spec.country) or provider_proxy
-    headers = _chatgpt_headers(client, token)
+    headers = _chatgpt_headers(client, token, sessionshift_bridge=sessionshift_bridge)
     if attestation:
         headers['oai-web-deployment-attestation'] = attestation
     if account_id:
@@ -2314,7 +2470,16 @@ def _run_upi_india_phase(
     billing_overrides = opts.get('billing') if isinstance(opts.get('billing'), dict) else None
     billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides, seed=job_id or None)
     taxes_body = {'checkout_session_id': cs_id, 'checkout_email': email, 'billing_country': spec.country, 'billing_name': billing.name, 'currency': spec.currency, 'tax_id': None, 'processor_entity': processor_entity, 'billing_address': {'line1': billing.line1, 'city': billing.city, 'state': billing.state, 'country': spec.country, 'postal_code': billing.postal}}
-    client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/taxes', headers=_target_headers(headers, '/backend-api/payments/checkout/taxes', referer), json_body=taxes_body, proxy=provider_proxy)
+    _tx_st, _tx_text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/taxes', headers=_target_headers(headers, '/backend-api/payments/checkout/taxes', referer), json_body=taxes_body, proxy=provider_proxy)
+    tax_minor: int | None = None
+    if _tx_st < 400 and _tx_text:
+        try:
+            _tx_json = json.loads(_tx_text)
+            tax_minor = _extract_minor_units_amount(_tx_json)
+        except Exception:
+            tax_minor = None
+    if amount_max is not None and tax_minor is not None and tax_minor > amount_max:
+        raise RuntimeError(f'{spec.rail_id} promo not eligible: amount policy failed after taxes: amount={tax_minor}')
     step(f'{spec.rail_id} ChatGPT taxes', 'ok', f'country={spec.country}')
     _human_pause('short')
     tax_form = {'eid': 'NA', 'tax_region[country]': spec.country, 'tax_region[postal_code]': billing.postal, 'tax_region[line1]': billing.line1, 'tax_region[city]': billing.city, 'tax_region[state]': billing.state, 'key': stripe_pk}
@@ -2337,7 +2502,13 @@ def _run_upi_india_phase(
     step(f'{spec.rail_id} Stripe tax region', 'ok', f'country={spec.country}')
     _human_pause('short')
     init = stripe_init(client, provider_proxy)
-    amount = _expected_amount(init)
+    init_minor = _extract_minor_units_amount(init)
+    if init_minor is not None:
+        amount = init_minor
+    elif tax_minor is not None:
+        amount = tax_minor
+    else:
+        amount = _expected_amount(init)
     _ensure_payment_method_offered(init, spec, 'tax refresh')
     if amount_max is not None and amount > amount_max:
         raise RuntimeError(f'{spec.rail_id} promo not eligible: amount policy failed after tax sync: amount={amount}')
@@ -2405,6 +2576,11 @@ def _run_upi_india_phase(
         confirm_form['consent[terms_of_service]'] = 'accepted'
         st, text, _ = client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}/confirm', headers=_stripe_headers(client), form=confirm_form, proxy=provider_proxy)
     confirm = _json_or_error(st, text, 'stripe confirm')
+    confirm_minor = _extract_minor_units_amount(confirm)
+    if confirm_minor is not None:
+        if amount_max is not None and confirm_minor > amount_max:
+            raise RuntimeError(f'{spec.rail_id} promo not eligible: amount policy failed after confirm: amount={confirm_minor}')
+        amount = confirm_minor
     step('stripe confirm', 'ok', 'completed')
     _human_pause('long')
     stripe_redirect = _extract_redirect_url(confirm, spec) or _extract_rail_from_text(text, spec)
