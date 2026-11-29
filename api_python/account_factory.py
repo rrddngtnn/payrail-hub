@@ -180,14 +180,30 @@ def wait_for_otp(config: MailConfig, email: str, *, since_ts: float, step: Calla
     return ""
 
 
-def _sentinel(session: Any, device_id: str, flow: str, proxy: str) -> dict[str, str]:
+def _sentinel(
+    session: Any,
+    device_id: str,
+    flow: str,
+    proxy: str,
+    *,
+    user_agent: str = "",
+    language: str = "",
+    accept_language: str = "",
+) -> dict[str, str]:
     try:
         try:
             from .sentinel_quickjs import get_sentinel_token_via_quickjs
         except ImportError:
             from sentinel_quickjs import get_sentinel_token_via_quickjs
         token = get_sentinel_token_via_quickjs(
-            session, device_id, flow=flow, page_url=f"{AUTH_ORIGIN}/", proxy=proxy,
+            session,
+            device_id,
+            flow=flow,
+            page_url=f"{AUTH_ORIGIN}/",
+            proxy=proxy,
+            user_agent=user_agent,
+            language=language,
+            accept_language=accept_language,
         )
         if token:
             return {"OpenAI-Sentinel-Token": token, "OAI-Telemetry": "[1,null]"}
@@ -268,7 +284,16 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
 
         auth_headers["origin"] = AUTH_ORIGIN
         auth_headers["referer"] = f"{AUTH_ORIGIN}/create-account/password"
-        auth_headers.update(_sentinel(session, device_id, "username_password_create", config.proxy))
+        auth_headers.update(
+            _sentinel(
+                session,
+                device_id,
+                "username_password_create",
+                config.proxy,
+                user_agent=headers["user-agent"],
+                accept_language=headers["accept-language"],
+            )
+        )
         if "password" in final_url:
             reg = session.post(
                 f"{AUTH_ORIGIN}/api/accounts/user/register",
@@ -286,7 +311,16 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step)
         if not code:
             raise RuntimeError("OTP timeout")
-        auth_headers.update(_sentinel(session, device_id, "email_otp_validate", config.proxy))
+        auth_headers.update(
+            _sentinel(
+                session,
+                device_id,
+                "email_otp_validate",
+                config.proxy,
+                user_agent=headers["user-agent"],
+                accept_language=headers["accept-language"],
+            )
+        )
         validate = session.post(
             f"{AUTH_ORIGIN}/api/accounts/email-otp/validate",
             headers=auth_headers,
@@ -300,7 +334,16 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         emit("otp validated", "ok", f"code={code[:2]}****")
 
         name = str(config.name or "").strip() or _random_profile()[0]
-        auth_headers.update(_sentinel(session, device_id, "create_account", config.proxy))
+        auth_headers.update(
+            _sentinel(
+                session,
+                device_id,
+                "create_account",
+                config.proxy,
+                user_agent=headers["user-agent"],
+                accept_language=headers["accept-language"],
+            )
+        )
         created = session.post(
             f"{AUTH_ORIGIN}/api/accounts/create_account",
             headers=auth_headers,

@@ -179,6 +179,22 @@ function parsePageUrl(rawUrl) {
   return { href, origin, protocol, host, hostname, pathname, search, hash };
 }
 
+function defineGlobal(name, value) {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, name);
+  if (desc && !desc.configurable) {
+    if (desc.writable || desc.set) {
+      globalThis[name] = value;
+    }
+    return;
+  }
+  Object.defineProperty(globalThis, name, {
+    value,
+    configurable: true,
+    writable: true,
+    enumerable: true,
+  });
+}
+
 function installRuntime(payload) {
   globalThis.__debugP = undefined;
   globalThis.SentinelSDK = undefined;
@@ -310,21 +326,33 @@ function installRuntime(payload) {
     }
   }
 
-  globalThis.window = globalThis;
-  globalThis.self = globalThis;
-  globalThis.top = globalThis;
-  globalThis.parent = globalThis;
-  globalThis.document = document;
-  globalThis.navigator = {
+  const navLanguage = String(payload.language || "en-US").trim() || "en-US";
+  const defaultLanguages = (() => {
+    const out = [navLanguage];
+    const base = navLanguage.split("-")[0];
+    if (base && base !== navLanguage) out.push(base);
+    return out;
+  })();
+  const navLanguages = Array.isArray(payload.languages)
+    ? payload.languages.map((x) => String(x || "").trim()).filter(Boolean)
+    : [];
+
+  defineGlobal("window", globalThis);
+  defineGlobal("self", globalThis);
+  defineGlobal("top", globalThis);
+  defineGlobal("parent", globalThis);
+  defineGlobal("document", document);
+  const navigatorProto = {
     userAgent: String(payload.user_agent || "Mozilla/5.0"),
-    language: String(payload.language || "en-US"),
-    languages: Array.isArray(payload.languages) ? payload.languages : ["en-US", "en"],
+    language: navLanguage,
+    languages: navLanguages.length > 0 ? navLanguages : defaultLanguages,
     hardwareConcurrency: Number(payload.hardware_concurrency || 12),
-    platform: "Win32",
+    platform: String(payload.platform || "Win32"),
     vendor: "Google Inc.",
     webdriver: false,
   };
-  globalThis.location = {
+  defineGlobal("navigator", Object.create(navigatorProto));
+  defineGlobal("location", {
     href: pageUrl.href,
     origin: pageUrl.origin,
     protocol: pageUrl.protocol,
@@ -333,73 +361,72 @@ function installRuntime(payload) {
     pathname: pageUrl.pathname,
     search: pageUrl.search,
     hash: pageUrl.hash,
-  };
-  globalThis.screen = screen;
-  globalThis.performance = performance;
-  globalThis.localStorage = createStorage();
-  globalThis.sessionStorage = createStorage();
+  });
+  defineGlobal("screen", screen);
+  defineGlobal("performance", performance);
+  defineGlobal("localStorage", createStorage());
+  defineGlobal("sessionStorage", createStorage());
   globalThis.__sentinel_init_pending = [];
   globalThis.__sentinel_token_pending = [];
 
   if (typeof globalThis.__real_fetch === "function" && typeof globalThis.__real_setTimeout === "function") {
-    globalThis.setTimeout = globalThis.__real_setTimeout;
-    globalThis.clearTimeout = typeof globalThis.__real_clearTimeout === "function" ? globalThis.__real_clearTimeout : () => {};
+    defineGlobal("setTimeout", globalThis.__real_setTimeout);
+    defineGlobal("clearTimeout", typeof globalThis.__real_clearTimeout === "function" ? globalThis.__real_clearTimeout : () => {});
   } else {
-    globalThis.setTimeout = (cb) => {
+    defineGlobal("setTimeout", (cb) => {
       if (typeof cb === "function") cb();
       return 1;
-    };
-    globalThis.clearTimeout = () => {};
+    });
+    defineGlobal("clearTimeout", () => {});
   }
-  globalThis.setInterval = () => 1;
-  globalThis.clearInterval = () => {};
-  globalThis.requestIdleCallback = (cb) => {
+  defineGlobal("setInterval", () => 1);
+  defineGlobal("clearInterval", () => {});
+  defineGlobal("requestIdleCallback", (cb) => {
     if (typeof cb === "function") cb({ didTimeout: false, timeRemaining: () => 50 });
     return 1;
-  };
-  globalThis.cancelIdleCallback = () => {};
-  globalThis.addEventListener = () => {};
-  globalThis.removeEventListener = () => {};
-  globalThis.dispatchEvent = () => true;
-  globalThis.postMessage = () => {};
+  });
+  defineGlobal("cancelIdleCallback", () => {});
+  defineGlobal("addEventListener", () => {});
+  defineGlobal("removeEventListener", () => {});
+  defineGlobal("dispatchEvent", () => true);
+  defineGlobal("postMessage", () => {});
 
-  globalThis.atob = (input) => String.fromCharCode(...base64ToBytes(input));
-  globalThis.btoa = (input) => {
+  defineGlobal("atob", (input) => String.fromCharCode(...base64ToBytes(input)));
+  defineGlobal("btoa", (input) => {
     const str = String(input || "");
     const bytes = [];
     for (let i = 0; i < str.length; i += 1) bytes.push(str.charCodeAt(i) & 255);
     return bytesToBase64(bytes);
-  };
-  globalThis.TextEncoder = globalThis.TextEncoder || TextEncoderPoly;
-  globalThis.TextDecoder = globalThis.TextDecoder || TextDecoderPoly;
-  globalThis.URL = globalThis.URL || URLPoly;
-  globalThis.URLSearchParams = globalThis.URLSearchParams || URLSearchParamsPoly;
-  globalThis.Event =
-    globalThis.Event ||
-    class Event {
+  });
+  if (!globalThis.TextEncoder) defineGlobal("TextEncoder", TextEncoderPoly);
+  if (!globalThis.TextDecoder) defineGlobal("TextDecoder", TextDecoderPoly);
+  if (!globalThis.URL) defineGlobal("URL", URLPoly);
+  if (!globalThis.URLSearchParams) defineGlobal("URLSearchParams", URLSearchParamsPoly);
+  if (!globalThis.Event) {
+    defineGlobal("Event", class Event {
       constructor(type) {
         this.type = type;
       }
-    };
-  globalThis.CustomEvent =
-    globalThis.CustomEvent ||
-    class CustomEvent extends globalThis.Event {
+    });
+  }
+  if (!globalThis.CustomEvent) {
+    defineGlobal("CustomEvent", class CustomEvent extends globalThis.Event {
       constructor(type, init) {
         super(type);
         this.detail = init && Object.prototype.hasOwnProperty.call(init, "detail") ? init.detail : null;
       }
-    };
-  globalThis.MessageChannel =
-    globalThis.MessageChannel ||
-    class MessageChannel {
+    });
+  }
+  if (!globalThis.MessageChannel) {
+    defineGlobal("MessageChannel", class MessageChannel {
       constructor() {
         this.port1 = { postMessage() {}, addEventListener() {}, removeEventListener() {}, start() {}, close() {} };
         this.port2 = { postMessage() {}, addEventListener() {}, removeEventListener() {}, start() {}, close() {} };
       }
-    };
-  globalThis.matchMedia =
-    globalThis.matchMedia ||
-    ((query) => ({
+    });
+  }
+  if (!globalThis.matchMedia) {
+    defineGlobal("matchMedia", (query) => ({
       media: String(query || ""),
       matches: false,
       onchange: null,
@@ -411,47 +438,58 @@ function installRuntime(payload) {
         return false;
       },
     }));
-  globalThis.getComputedStyle =
-    globalThis.getComputedStyle ||
-    (() => ({
+  }
+  if (!globalThis.getComputedStyle) {
+    defineGlobal("getComputedStyle", () => ({
       getPropertyValue() {
         return "";
       },
     }));
-  globalThis.history = globalThis.history || { length: 1, state: null, back() {}, forward() {}, go() {}, pushState() {}, replaceState() {} };
-  globalThis.chrome = globalThis.chrome || { runtime: {}, app: {} };
-  globalThis.CSS = globalThis.CSS || { supports() { return true; } };
-  globalThis.indexedDB =
-    globalThis.indexedDB ||
-    {
+  }
+  if (!globalThis.history) {
+    defineGlobal("history", { length: 1, state: null, back() {}, forward() {}, go() {}, pushState() {}, replaceState() {} });
+  }
+  if (!globalThis.chrome) {
+    defineGlobal("chrome", { runtime: {}, app: {} });
+  }
+  if (!globalThis.CSS) {
+    defineGlobal("CSS", { supports() { return true; } });
+  }
+  if (!globalThis.indexedDB) {
+    defineGlobal("indexedDB", {
       open() {
         return { onerror: null, onsuccess: null, onupgradeneeded: null, result: {}, error: null };
       },
       deleteDatabase() {
         return {};
       },
-    };
+    });
+  }
   if (typeof globalThis.__real_fetch === "function") {
     // Network-capable actions (init/observer/token) get a real fetch; the rest keep the throw-mock.
-    globalThis.fetch = globalThis.__real_fetch;
+    defineGlobal("fetch", globalThis.__real_fetch);
   } else {
-    globalThis.fetch = async () => {
+    defineGlobal("fetch", async () => {
       throw new Error("fetch should not be called");
-    };
+    });
   }
 
+  const nativeCrypto = globalThis.crypto;
   const randomFill = (arr) => {
     for (let i = 0; i < arr.length; i += 1) {
       arr[i] = Math.floor(Math.random() * 256);
     }
     return arr;
   };
-  globalThis.crypto = {
-    randomUUID: globalThis.crypto && typeof globalThis.crypto.randomUUID === "function"
-      ? globalThis.crypto.randomUUID.bind(globalThis.crypto)
+  defineGlobal("crypto", {
+    randomUUID: nativeCrypto && typeof nativeCrypto.randomUUID === "function"
+      ? nativeCrypto.randomUUID.bind(nativeCrypto)
       : undefined,
-    getRandomValues: randomFill,
-  };
+    getRandomValues: nativeCrypto && typeof nativeCrypto.getRandomValues === "function"
+      ? nativeCrypto.getRandomValues.bind(nativeCrypto)
+      : randomFill,
+    subtle: nativeCrypto && nativeCrypto.subtle ? nativeCrypto.subtle : undefined,
+  });
 }
 
 function loadPatchedSdk(sdkSource) {

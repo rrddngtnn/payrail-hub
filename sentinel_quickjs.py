@@ -484,6 +484,44 @@ def _fetch_sentinel_challenge(
     return payload
 
 
+def _resolve_languages(
+    *,
+    language: str = "",
+    accept_language: str = "",
+    languages: Optional[list[str]] = None,
+) -> tuple[str, list[str]]:
+    """Normalize primary navigator.language and navigator.languages list."""
+    resolved_lang = str(language or "").strip()
+    seen: set[str] = set()
+    resolved_langs: list[str] = []
+
+    def _add(tag: str) -> None:
+        cleaned = str(tag or "").strip()
+        if not cleaned or cleaned == "*":
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            resolved_langs.append(cleaned)
+
+    if languages:
+        for item in languages:
+            _add(item)
+    else:
+        if resolved_lang:
+            _add(resolved_lang)
+        if accept_language:
+            for part in str(accept_language).split(","):
+                tag = part.split(";", 1)[0].strip()
+                _add(tag)
+        if resolved_lang and len(resolved_langs) == 1 and "-" in resolved_lang:
+            _add(resolved_lang.split("-", 1)[0])
+
+    if not resolved_lang and resolved_langs:
+        resolved_lang = resolved_langs[0]
+    return resolved_lang, resolved_langs
+
+
 def get_sentinel_token_via_quickjs(
     session: Any,
     device_id: str,
@@ -495,6 +533,8 @@ def get_sentinel_token_via_quickjs(
     proxy: str = "",
     user_agent: str = "",
     language: str = "",
+    languages: Optional[list[str]] = None,
+    accept_language: str = "",
 ) -> Optional[str]:
     """Try the QuickJS path. Return JSON string on success, None on any failure.
 
@@ -510,7 +550,11 @@ def get_sentinel_token_via_quickjs(
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
     effective_proxy = _extract_session_proxy(session, proxy)
     resolved_ua = str(user_agent or "").strip()
-    resolved_lang = str(language or "").strip()
+    resolved_lang, resolved_languages = _resolve_languages(
+        language=language,
+        accept_language=accept_language,
+        languages=languages,
+    )
     try:
         ver = discover_sentinel_version()
         sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
@@ -526,6 +570,8 @@ def get_sentinel_token_via_quickjs(
             req_payload["user_agent"] = resolved_ua
         if resolved_lang:
             req_payload["language"] = resolved_lang
+        if resolved_languages:
+            req_payload["languages"] = resolved_languages
         requirements = _run_quickjs_action(
             action="requirements",
             sdk_file=sdk_file,
@@ -559,6 +605,8 @@ def get_sentinel_token_via_quickjs(
             solve_payload["user_agent"] = resolved_ua
         if resolved_lang:
             solve_payload["language"] = resolved_lang
+        if resolved_languages:
+            solve_payload["languages"] = resolved_languages
         solved = _run_quickjs_action(
             action="solve",
             sdk_file=sdk_file,
@@ -602,6 +650,8 @@ def get_sentinel_so_token_via_quickjs(
     proxy: str = "",
     user_agent: str = "",
     language: str = "",
+    languages: Optional[list[str]] = None,
+    accept_language: str = "",
 ) -> Optional[str]:
     """Generate OpenAI-Sentinel-SO-Token via the SDK's `observer` action."""
     log = log or (lambda m: logger.info(m))
@@ -613,7 +663,11 @@ def get_sentinel_so_token_via_quickjs(
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
     effective_proxy = _extract_session_proxy(session, proxy)
     resolved_ua = str(user_agent or "").strip()
-    resolved_lang = str(language or "").strip()
+    resolved_lang, resolved_languages = _resolve_languages(
+        language=language,
+        accept_language=accept_language,
+        languages=languages,
+    )
     try:
         ver = discover_sentinel_version()
         sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
@@ -629,6 +683,8 @@ def get_sentinel_so_token_via_quickjs(
             obs_payload["user_agent"] = resolved_ua
         if resolved_lang:
             obs_payload["language"] = resolved_lang
+        if resolved_languages:
+            obs_payload["languages"] = resolved_languages
         out = _run_quickjs_action(
             action="observer",
             sdk_file=sdk_file,

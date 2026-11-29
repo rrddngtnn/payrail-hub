@@ -1242,8 +1242,32 @@ def _import_build_sentinel_token():
     if not (os.path.isfile(node_bin) or shutil.which(node_bin)):
         return None
 
-    def _quickjs_adapter(session: Any, device_id: str, *, flow: str = 'authorize_continue', page_url: str = '', proxy: str = '', **_unused: Any):
-        return get_sentinel_token_via_quickjs(session, device_id, flow=flow, page_url=page_url, proxy=proxy)
+    def _quickjs_adapter(
+        session: Any,
+        device_id: str,
+        *,
+        flow: str = 'authorize_continue',
+        page_url: str = '',
+        proxy: str = '',
+        user_agent: str = '',
+        language: str = '',
+        locale: str = '',
+        accept_language: str = '',
+        languages: list[str] | None = None,
+        **_unused: Any,
+    ):
+        resolved_lang = str(language or locale or '').strip()
+        return get_sentinel_token_via_quickjs(
+            session,
+            device_id,
+            flow=flow,
+            page_url=page_url,
+            proxy=proxy,
+            user_agent=user_agent,
+            language=resolved_lang,
+            languages=languages,
+            accept_language=accept_language,
+        )
 
     return _quickjs_adapter
 
@@ -1255,10 +1279,31 @@ def _sentinel_checkout_headers(client: UpiHttpClient, *, page_url: str = '') -> 
         if build_sentinel_token is None:
             return out
         resolved_page_url = str(page_url or '').strip() or 'https://chatgpt.com/'
+        client_ua = str(getattr(client, 'ua', '') or '').strip()
+        client_locale = str(getattr(client, 'locale', '') or '').strip()
+        client_accept_lang = str(getattr(client, 'accept_language', '') or '').strip()
         try:
-            token = build_sentinel_token(client.session, client.device_id, flow='chatgpt_checkout', page_url=resolved_page_url, proxy=client.proxy)
+            token = build_sentinel_token(
+                client.session,
+                client.device_id,
+                flow='chatgpt_checkout',
+                page_url=resolved_page_url,
+                proxy=client.proxy,
+                user_agent=client_ua,
+                language=client_locale,
+                accept_language=client_accept_lang,
+            )
         except TypeError:
-            token = build_sentinel_token(client.session, client.device_id, flow='chatgpt_checkout')
+            try:
+                token = build_sentinel_token(
+                    client.session,
+                    client.device_id,
+                    flow='chatgpt_checkout',
+                    page_url=resolved_page_url,
+                    proxy=client.proxy,
+                )
+            except TypeError:
+                token = build_sentinel_token(client.session, client.device_id, flow='chatgpt_checkout')
         if token:
             out['OpenAI-Sentinel-Token'] = token
             out['OAI-Telemetry'] = '[1,null]'
@@ -1270,6 +1315,9 @@ def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> 
     out = dict(headers)
     out['x-oai-is-client-observation'] = 'true'
     page_url = str(headers.get('referer') or headers.get('Referer') or 'https://chatgpt.com/').strip() or 'https://chatgpt.com/'
+    client_ua = str(getattr(client, 'ua', '') or '').strip()
+    client_locale = str(getattr(client, 'locale', '') or '').strip()
+    client_accept_lang = str(getattr(client, 'accept_language', '') or '').strip()
     try:
         build_sentinel_token = _import_build_sentinel_token()
         if build_sentinel_token is None:
@@ -1277,9 +1325,12 @@ def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> 
             return out
         for flow in ('checkout_session_approval', 'chatgpt_checkout', 'authorize_continue', 'checkout_pay', 'checkout_approve'):
             try:
-                token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client.ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client.accept_language, locale=client.locale, page_url=page_url, proxy=client.proxy)
+                token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client_ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client_accept_lang, locale=client_locale, language=client_locale, page_url=page_url, proxy=client.proxy)
             except TypeError:
-                token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client.ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client.accept_language, locale=client.locale)
+                try:
+                    token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client_ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client_accept_lang, locale=client_locale)
+                except TypeError:
+                    token = build_sentinel_token(client.session, client.device_id, flow=flow)
             if token:
                 out['OpenAI-Sentinel-Token'] = token
                 out['OAI-Telemetry'] = '[1,null]'
@@ -1288,7 +1339,16 @@ def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> 
         if out.get('OpenAI-Sentinel-Token') and not out.get('OpenAI-Sentinel-SO-Token'):
             try:
                 from sentinel_quickjs import get_sentinel_so_token_via_quickjs
-                so_tok = get_sentinel_so_token_via_quickjs(client.session, client.device_id, flow=out.get('_upi_sentinel_flow') or 'checkout_session_approval', page_url=page_url, proxy=client.proxy)
+                so_tok = get_sentinel_so_token_via_quickjs(
+                    client.session,
+                    client.device_id,
+                    flow=out.get('_upi_sentinel_flow') or 'checkout_session_approval',
+                    page_url=page_url,
+                    proxy=client.proxy,
+                    user_agent=client_ua,
+                    language=client_locale,
+                    accept_language=client_accept_lang,
+                )
                 if so_tok:
                     out['OpenAI-Sentinel-SO-Token'] = so_tok
             except Exception:
