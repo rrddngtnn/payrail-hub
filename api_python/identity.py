@@ -25,9 +25,27 @@ class BillingIdentity:
     postal: str
     country: str  # ISO 3166-1 alpha-2
     phone: str = ""
+    tax_id: str = ""
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+def _generate_br_cpf(rng: random.Random) -> str:
+    """Generate a structurally valid 11-digit Brazilian CPF (mod-11 check digits)."""
+    while True:
+        digits = [rng.randint(0, 9) for _ in range(9)]
+        if len(set(digits)) > 1:
+            break
+    s1 = sum(d * w for d, w in zip(digits, range(10, 1, -1)))
+    r1 = (s1 * 10) % 11
+    d1 = 0 if r1 >= 10 else r1
+    digits.append(d1)
+    s2 = sum(d * w for d, w in zip(digits, range(11, 1, -1)))
+    r2 = (s2 * 10) % 11
+    d2 = 0 if r2 >= 10 else r2
+    digits.append(d2)
+    return "".join(str(d) for d in digits)
 
 
 # First/last name pools per locale. Keep pools modest but plausible.
@@ -127,6 +145,45 @@ _GEO = {
 }
 
 
+_EXTRA_GEO = {
+    "KR": {
+        "first": ["Minjun", "Seojun", "Jiwon", "Sumin", "Hyunwoo", "Jisoo"],
+        "last": ["Kim", "Lee", "Park", "Choi", "Jung", "Kang"],
+        "streets": ["Teheran-ro", "Gangnam-daero", "Sejong-daero", "Jong-ro"],
+        "cities": [("Seoul", "Seoul", "06236"), ("Busan", "Busan", "48058"), ("Incheon", "Incheon", "21999")],
+        "phone_fmt": "+82-10-%08d",
+    },
+    "PL": {
+        "first": ["Jakub", "Kacper", "Zofia", "Maja", "Piotr", "Anna"],
+        "last": ["Nowak", "Kowalski", "Wisniewski", "Wojcik", "Kaminski", "Zielinski"],
+        "streets": ["Marszalkowska", "Krakowskie Przedmiescie", "Piotrkowska", "Florianska"],
+        "cities": [("Warsaw", "MZ", "00-001"), ("Krakow", "MA", "31-001"), ("Gdansk", "PM", "80-001")],
+        "phone_fmt": "+48-5%08d",
+    },
+    "DE": {
+        "first": ["Lukas", "Leon", "Hannah", "Mia", "Felix", "Laura"],
+        "last": ["Mueller", "Schmidt", "Schneider", "Fischer", "Weber", "Wagner"],
+        "streets": ["Friedrichstrasse", "Kurfuerstendamm", "Maximilianstrasse", "Zeil"],
+        "cities": [("Berlin", "BE", "10117"), ("Munich", "BY", "80331"), ("Frankfurt", "HE", "60311")],
+        "phone_fmt": "+49-17%08d",
+    },
+    "FR": {
+        "first": ["Lucas", "Hugo", "Emma", "Chloe", "Louis", "Camille"],
+        "last": ["Martin", "Bernard", "Dubois", "Thomas", "Robert", "Richard"],
+        "streets": ["Rue de Rivoli", "Avenue des Champs-Elysees", "Rue de la Republique", "Boulevard Saint-Germain"],
+        "cities": [("Paris", "IDF", "75001"), ("Lyon", "ARA", "69001"), ("Marseille", "PAC", "13001")],
+        "phone_fmt": "+33-6%08d",
+    },
+    "SG": {
+        "first": ["Wei", "Ryan", "Rachel", "Chloe", "Ethan", "Claire"],
+        "last": ["Tan", "Lim", "Lee", "Ng", "Ong", "Wong"],
+        "streets": ["Orchard Road", "Marina Boulevard", "Raffles Quay", "Robinson Road"],
+        "cities": [("Singapore", "SG", "018989"), ("Singapore", "SG", "238801"), ("Singapore", "SG", "048583")],
+        "phone_fmt": "+65-9%07d",
+    },
+}
+
+
 def supported_countries() -> list[str]:
     return sorted(_GEO.keys())
 
@@ -152,10 +209,11 @@ def generate_billing_identity(country: str, seed: str | None = None) -> BillingI
     line1 = f"{street_no} {rng.choice(geo['streets'])}"
     city, state, postal = rng.choice(geo["cities"])
     phone = geo["phone_fmt"] % rng.randint(10_000_000, 99_999_999)
+    tax_id = _generate_br_cpf(rng) if cc == "BR" else ""
 
     return BillingIdentity(
         name=name, line1=line1, city=city, state=state,
-        postal=postal, country=cc, phone=phone,
+        postal=postal, country=cc, phone=phone, tax_id=tax_id,
     )
 
 
@@ -175,6 +233,21 @@ def env_billing_identity(
     cc = str(ov.get("country") or country or "IN").strip().upper()
     if cc in _GEO:
         autofill = generate_billing_identity(cc, seed=seed)
+    elif cc in _EXTRA_GEO:
+        rng = random.Random(f"billing:{cc}:{seed}") if seed else random.Random()
+        eg = _EXTRA_GEO[cc]
+        city, state, postal = rng.choice(eg["cities"])
+        phone_num = rng.randint(1_000_000, 9_999_999) if "%07d" in eg["phone_fmt"] else rng.randint(10_000_000, 99_999_999)
+        autofill = BillingIdentity(
+            name=f"{rng.choice(eg['first'])} {rng.choice(eg['last'])}",
+            line1=f"{rng.randint(1, 999)} {rng.choice(eg['streets'])}",
+            city=city,
+            state=state,
+            postal=postal,
+            country=cc,
+            phone=eg["phone_fmt"] % phone_num,
+            tax_id="",
+        )
     else:
         autofill = BillingIdentity(
             name="Alex Taylor",
@@ -184,6 +257,7 @@ def env_billing_identity(
             postal="10001",
             country=cc,
             phone="",
+            tax_id="",
         )
 
     def _pick(key: str, suffix: str, fallback: str) -> str:
@@ -206,4 +280,5 @@ def env_billing_identity(
         postal=_pick("postal", "POSTAL", _pick("postal_code", "POSTAL_CODE", autofill.postal)),
         country=cc,
         phone=_pick("phone", "PHONE", autofill.phone),
+        tax_id=_pick("tax_id", "TAX_ID", autofill.tax_id),
     )

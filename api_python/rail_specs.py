@@ -358,6 +358,7 @@ _GENERIC_PAYMENT_PATTERNS = (
     r"https://[^\s\"'<>]*paypal\.com/agreements/approve[^\s\"'<>]*",
     r"https://[^\s\"'<>]*ideal\.nl/[^\s\"'<>]+",
     r"https://[^\s\"'<>]*gcash\.com/[^\s\"'<>]+",
+    r"https://[^\s\"'<>]*nicepay\.co\.kr/[^\s\"'<>]+",
     r"https://[^\s\"'<>]*kakaopay[^\s\"'<>]+",
     r"https://pm-redirects\.stripe\.com/authorize/[^\s\"'<>]+",
     r"https://hooks\.stripe\.com/redirect/[^\s\"'<>]+",

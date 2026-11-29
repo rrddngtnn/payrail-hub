@@ -112,6 +112,73 @@ def test_cs_phase_honors_separate_stripe_client_signature():
     assert "stripe_proxy" in sig.parameters
 
 
+def test_br_cpf_tax_id_generated_and_sent_in_confirmation_token():
+    from api_python.identity import env_billing_identity
+    from api_python.rail_specs import PIX_SPEC
+
+    billing = env_billing_identity("BR", env_prefix="PIX_BILLING_", seed="pix-test-1")
+    assert len(billing.tax_id) == 11 and billing.tax_id.isdigit()
+    # Verify mod-11 check digits
+    digits = [int(c) for c in billing.tax_id]
+    r1 = (sum(d * w for d, w in zip(digits[:9], range(10, 1, -1))) * 10) % 11
+    assert digits[9] == (0 if r1 >= 10 else r1)
+    r2 = (sum(d * w for d, w in zip(digits[:10], range(11, 1, -1))) * 10) % 11
+    assert digits[10] == (0 if r2 >= 10 else r2)
+
+    client = _FakeClient({"id": "ctoken_pix_1"})
+    ctok = svc._oaics_confirmation_token(
+        client, "pk_live_1", billing, "test@example.com",
+        "https://chatgpt.com/checkout/verify", "js-1", "es-1", "cfg-1", "",
+        spec=PIX_SPEC,
+    )
+    assert ctok == "ctoken_pix_1"
+    form = client.calls[0][2]["form"]
+    assert form["payment_method_data[billing_details][tax_id]"] == billing.tax_id
+
+
+def test_oaics_b_runs_confirm_then_custom_payment_method_start(monkeypatch):
+    from api_python.rail_specs import build_custom_spec
+
+    spec = build_custom_spec(country="PH", currency="PHP", payment_method_type="gcash")
+    assert spec.matches_payment_url("https://pay.nicepay.co.kr/v1/checkout/pay/abc")
+
+    responses = [
+        (200, {"using_automatic_tax": True}),
+        (200, {"status": "success"}),
+        (200, {"status": "requires_action", "next_action": {"url": "https://m.gcash.com/gcashapp/gcash-merchants-auth/index.html?x=1"}}),
+    ]
+    calls = []
+
+    class _SeqClient(_FakeClient):
+        def request(self, method, url, **kwargs):
+            calls.append((method, url, kwargs))
+            st, body = responses.pop(0)
+            return st, __import__("json").dumps(body), {}
+
+    monkeypatch.setattr(svc, "_oaics_headers", lambda *a, **k: {})
+    monkeypatch.setattr(svc, "_jwt_email", lambda t: "user@example.com")
+    client = _SeqClient()
+    steps = []
+    res = svc._run_oaics_custom_method_path(
+        client, "tok", "oaics_ph1", "openai_llc", "http://ph.invalid",
+        {"custom_payment_methods": [{"id": "cpmt_gcash_1", "options": {"type": "static"}}]},
+        lambda n, s, d: steps.append((n, s, d)), steps,
+        spec=spec, opts={},
+    )
+    assert res["success"] is True
+    assert res["long_url"].startswith("https://m.gcash.com/")
+    assert calls[1][1].endswith("/backend-api/payments/checkout/confirm")
+    assert calls[1][2]["json_body"] == {
+        "checkout_session_id": "oaics_ph1",
+        "selected_payment_method_type": "cpmt_gcash_1",
+    }
+    assert calls[2][1].endswith("/backend-api/payments/checkout/custom_payment_method/start")
+    assert calls[2][2]["json_body"] == {
+        "checkout_session_id": "oaics_ph1",
+        "custom_payment_method_type_id": "cpmt_gcash_1",
+    }
+
+
 def test_setup_intent_uses_setup_intents_endpoint():
     client = _FakeClient({"status": "requires_action"})
     svc._oaics_confirm_stripe_intent(

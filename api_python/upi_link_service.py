@@ -1998,6 +1998,8 @@ def _oaics_confirmation_token(
     }
     if billing.phone:
         form['payment_method_data[billing_details][phone]'] = billing.phone
+    if getattr(billing, 'tax_id', ''):
+        form['payment_method_data[billing_details][tax_id]'] = billing.tax_id
     if elements_config_id:
         form['client_attribution_metadata[elements_session_config_id]'] = elements_config_id
     st, text, _ = client.request(
@@ -2221,10 +2223,16 @@ def _run_oaics_custom_method_path(
     sessionshift_bridge: str = '',
     checkout_amount: int | None = None,
     checkout_minor: int | None = None,
+    stripe_client: UpiHttpClient | None = None,
+    stripe_proxy: str | None = None,
 ) -> dict[str, Any]:
     _, extract_redirect_candidate = _import_oaics_runtime()
     eff_bridge = str(sessionshift_bridge or '').strip() or _resolve_sessionshift_bridge(opts)
+    eff_stripe_client = stripe_client or client
+    eff_stripe_proxy = checkout_proxy if stripe_proxy is None else stripe_proxy
     custom_method_id = _resolve_oaics_cpmt_id(spec, opts, state)
+    if not custom_method_id:
+        raise RuntimeError(f'{spec.rail_id} oaics-b missing custom_payment_method_type_id')
     state_minor = _extract_minor_units_amount(state)
     state_amt = _oaics_amount_minor(state)
     if state_amt is None:
@@ -2242,20 +2250,47 @@ def _run_oaics_custom_method_path(
         expected_oaics_amount = 0
     else:
         expected_oaics_amount = state_amt if state_amt is not None else 0
+    referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
+    try:
+        email = _jwt_email(token)
+        billing_overrides = opts.get('billing') if isinstance(opts.get('billing'), dict) else None
+        billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides)
+        _oaics_submit_taxes(
+            client, token, cs_id, processor_entity, referer, checkout_proxy,
+            spec=spec, billing=billing, email=email, attestation=attestation, account_id=account_id,
+            sessionshift_bridge=eff_bridge,
+        )
+    except Exception:
+        pass
+    confirm_headers = _oaics_headers(
+        client, token, '/backend-api/payments/checkout/confirm', referer,
+        attestation=attestation, account_id=account_id, sessionshift_bridge=eff_bridge,
+    )
+    confirm_body = {
+        'checkout_session_id': cs_id,
+        'selected_payment_method_type': custom_method_id,
+    }
+    cst, ctext, _ = client.request(
+        'POST',
+        'https://chatgpt.com/backend-api/payments/checkout/confirm',
+        headers=confirm_headers,
+        json_body=confirm_body,
+        proxy=checkout_proxy,
+    )
+    confirmed = _json_or_error(cst, ctext, 'oaics-b checkout/confirm')
+    cstatus = str(confirmed.get('status') or '').strip().lower()
+    if cstatus == 'blocked':
+        raise RuntimeError('oaics-b checkout/confirm blocked by risk control: result=blocked')
+    if cstatus and cstatus != 'success':
+        raise RuntimeError(f'oaics-b checkout/confirm failed: status={cstatus}; {ctext[:240]}')
+    step('oaics-b confirm', 'ok', f'cpmt={custom_method_id}')
     start_body = {
         'checkout_session_id': cs_id,
-        'processor_entity': processor_entity,
-        'payment_method_type': spec.payment_method_type,
         'custom_payment_method_type_id': custom_method_id,
-        'amount': expected_oaics_amount,
-        'amount_minor': expected_oaics_amount,
-        'expected_amount': expected_oaics_amount,
-        'currency': spec.currency.lower(),
     }
-    referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
     start_headers = _oaics_headers(
         client, token, '/backend-api/payments/checkout/custom_payment_method/start', referer,
-        attestation=attestation, account_id=account_id, sessionshift_bridge=eff_bridge,
+        attestation=attestation, account_id=account_id, with_sentinel=False, sessionshift_bridge=eff_bridge,
     )
     st, text, _ = client.request(
         'POST',
@@ -2268,10 +2303,10 @@ def _run_oaics_custom_method_path(
     oaics_due = _oaics_amount_minor(started)
     if amount_max is not None and oaics_due is not None and oaics_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-b amount policy failed: amount={oaics_due}')
-    raw_redirect = _extract_redirect_url(started, spec) or extract_redirect_candidate(started, spec)
+    raw_redirect = _extract_redirect_url(started, spec) or extract_redirect_candidate(started, spec) or _first_string(started.get('next_action') if isinstance(started.get('next_action'), dict) else {}, ['url'])
     if not raw_redirect:
         raise RuntimeError(f'oaics-b custom_payment_method/start returned no redirect: {text[:240]}')
-    long_url = _resolve_external_redirect(client, raw_redirect, checkout_proxy, spec=spec) or raw_redirect
+    long_url = _resolve_external_redirect(eff_stripe_client, raw_redirect, eff_stripe_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
     result = {
         'success': True,
@@ -2326,7 +2361,12 @@ def _run_oaics_flow(
     custom_methods = _usable_custom_methods(state)
     explicit_cpmt = _explicit_custom_method_override(spec, opts)
     matched_cpmt = _match_custom_method(custom_methods, spec.payment_method_type, explicit_cpmt)
-    use_oaics_a = bool(customer_secret) and not matched_cpmt
+    offered_pmts = {str(p).strip().lower() for p in (state.get('payment_method_types') or [])} if isinstance(state, dict) else set()
+    prefers_custom_method = bool(matched_cpmt) or (
+        bool(custom_methods)
+        and str(spec.payment_method_type or '').strip().lower() not in offered_pmts
+    )
+    use_oaics_a = bool(customer_secret) and not prefers_custom_method
 
     if use_oaics_a:
         try:
@@ -2347,6 +2387,7 @@ def _run_oaics_flow(
                     spec=spec, opts=opts, attestation=attestation, account_id=account_id,
                     sessionshift_bridge=eff_bridge, checkout_amount=checkout_amount,
                     checkout_minor=checkout_minor,
+                    stripe_client=stripe_client, stripe_proxy=stripe_proxy,
                 )
             except Exception as oaics_b_exc:
                 raise RuntimeError(
@@ -2360,6 +2401,7 @@ def _run_oaics_flow(
             spec=spec, opts=opts, attestation=attestation, account_id=account_id,
             sessionshift_bridge=eff_bridge, checkout_amount=checkout_amount,
             checkout_minor=checkout_minor,
+            stripe_client=stripe_client, stripe_proxy=stripe_proxy,
         )
     except Exception as oaics_b_exc:
         if state_err:
