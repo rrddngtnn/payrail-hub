@@ -19,21 +19,13 @@ try:
     import fcntl
 except ImportError:
     fcntl = None
-CHECKOUT_REGION = 'IN'
-PROMOTION_REGION = 'VN'
-PROVIDER_REGION = 'IN'
-APPROVE_REGION = 'IN'
 MAX_APPROVE_ATTEMPTS = 6
 MAX_REBUILD_ATTEMPTS = 2
 AMOUNT_POLICY_MAX = 50000
 IN_CHROME_PROFILES = ({'impersonate': 'chrome136', 'major': 136, 'build': 7103, 'patch_range': (48, 175), 'sec_ch_ua': '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"'}, {'impersonate': 'chrome131', 'major': 131, 'build': 6778, 'patch_range': (69, 205), 'sec_ch_ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"'})
-IN_ACCEPT_LANGUAGE = 'en-IN,en;q=0.9,hi;q=0.8'
-IN_BROWSER_LOCALE = 'en-IN'
-VN_ACCEPT_LANGUAGE = 'vi-VN,vi;q=0.9,en;q=0.8'
-VN_BROWSER_LOCALE = 'vi-VN'
 COUNTRY_LOCALES = {
-    'IN': (IN_ACCEPT_LANGUAGE, IN_BROWSER_LOCALE),
-    'VN': (VN_ACCEPT_LANGUAGE, VN_BROWSER_LOCALE),
+    'IN': ('en-IN,en;q=0.9,hi;q=0.8', 'en-IN'),
+    'VN': ('vi-VN,vi;q=0.9,en;q=0.8', 'vi-VN'),
     'NL': ('en-NL,nl;q=0.9,en;q=0.8', 'en-NL'),
     'BR': ('pt-BR,pt;q=0.9,en;q=0.8', 'pt-BR'),
     'ID': ('en-ID,id;q=0.9,en;q=0.8', 'en-ID'),
@@ -46,10 +38,118 @@ HUMAN_DELAY_LONG = (2.5, 5.0)
 REGION_HANDOFF_DELAY = (3.5, 6.5)
 CHATGPT_CLIENT_VERSION = os.environ.get('PAYRAIL_CHATGPT_CLIENT_VERSION') or 'prod-db390ebea64862bf1899c420a4c736e0cf639747'
 CHATGPT_CLIENT_BUILD = os.environ.get('PAYRAIL_CHATGPT_CLIENT_BUILD') or '7904904'
-STRIPE_VERSION = os.environ.get('PAYRAIL_STRIPE_VERSION') or '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1'
-STRIPE_RUNTIME_VERSION = os.environ.get('PAYRAIL_STRIPE_RUNTIME_VERSION') or '6f8494a281'
-UPI_PROMO_COUPON = os.environ.get('PAYRAIL_UPI_PROMO_COUPON') or 'plus-1-month-free'
 DEFAULT_LOCAL_PROXY = ""
+_DISABLED_OPTION_VALUES = frozenset({'none', 'off', '0', 'false', 'unlimited'})
+
+
+def _is_disabled_option(raw: Any) -> bool:
+    return str(raw or '').strip().lower() in _DISABLED_OPTION_VALUES
+
+
+def _country_locale_defaults(region: str) -> tuple[str, str]:
+    cc = str(region or '').strip().upper()
+    if cc in COUNTRY_LOCALES:
+        return COUNTRY_LOCALES[cc]
+    if cc:
+        return (f'en-{cc},en;q=0.9', f'en-{cc}')
+    return ('en-US,en;q=0.9', 'en-US')
+
+
+def _normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
+    opts = dict(options or {})
+    alias_pairs = (
+        ('poolKeep', 'pool_keep'),
+        ('poolMax', 'pool_max'),
+        ('promoId', 'promo_campaign_id'),
+        ('retryCount', 'retry_count'),
+        ('setupRetry', 'setup_retry'),
+    )
+    for src, dst in alias_pairs:
+        if src in opts and opts[src] is not None:
+            existing = opts.get(dst)
+            if existing is None or (isinstance(existing, str) and not existing.strip()):
+                opts[dst] = opts[src]
+    return opts
+
+
+def _resolve_positive_int(raw: Any, default: int, *, minimum: int = 1, maximum: int = 50) -> int:
+    if raw is not None and str(raw).strip() != '':
+        try:
+            return max(minimum, min(maximum, int(raw)))
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def _default_stripe_version() -> str:
+    try:
+        from .gopay_runtime import _DEFAULT_STRIPE_VERSION
+        return _DEFAULT_STRIPE_VERSION
+    except ImportError:
+        try:
+            from gopay_runtime import _DEFAULT_STRIPE_VERSION
+            return _DEFAULT_STRIPE_VERSION
+        except ImportError:
+            return '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1'
+
+
+def _resolve_stripe_version(spec: Any = None, options: dict[str, Any] | None = None) -> str:
+    opts = _normalize_options(options)
+    opt_val = str(opts.get('stripe_version') or '').strip()
+    if opt_val:
+        return opt_val
+    rid = str(getattr(spec, 'rail_id', '') or '').strip().upper()
+    keys = (f'PAYRAIL_STRIPE_VERSION_{rid}', 'PAYRAIL_STRIPE_VERSION') if rid else ('PAYRAIL_STRIPE_VERSION',)
+    for key in keys:
+        env_val = str(os.environ.get(key) or '').strip()
+        if env_val:
+            return env_val
+    return _default_stripe_version()
+
+
+def _resolve_stripe_runtime_version(spec: Any = None, options: dict[str, Any] | None = None) -> str:
+    opts = _normalize_options(options)
+    opt_val = str(opts.get('stripe_runtime_version') or '').strip()
+    if opt_val:
+        return opt_val
+    rid = str(getattr(spec, 'rail_id', '') or '').strip()
+    try:
+        from .gopay_runtime import discover_stripe_runtime_version
+        return discover_stripe_runtime_version(rail_id=rid)
+    except ImportError:
+        try:
+            from gopay_runtime import discover_stripe_runtime_version
+            return discover_stripe_runtime_version(rail_id=rid)
+        except ImportError:
+            return '01fea00c60'
+
+
+def _resolve_promo_coupon(spec: Any = None, options: dict[str, Any] | None = None) -> str:
+    opts = _normalize_options(options)
+    if 'promo_campaign_id' in opts and opts['promo_campaign_id'] is not None:
+        raw = str(opts['promo_campaign_id']).strip()
+        return '' if (not raw or _is_disabled_option(raw)) else raw
+    if spec is not None and hasattr(spec, 'resolve_promo_campaign'):
+        return str(spec.resolve_promo_campaign() or '').strip()
+    rid = str(getattr(spec, 'rail_id', '') or '').strip().upper()
+    keys = [f'PAYRAIL_PROMO_{rid}', 'PAYRAIL_PROMO'] if rid else ['PAYRAIL_PROMO']
+    keys.append('PAYRAIL_UPI_PROMO_COUPON')
+    for key in keys:
+        val = str(os.environ.get(key) or '').strip()
+        if val:
+            return '' if _is_disabled_option(val) else val
+    return ''
+
+
+def _resolve_return_url_host(spec: Any, opts: dict[str, Any]) -> str:
+    if 'return_url_host' in opts and opts['return_url_host'] is not None:
+        raw = str(opts['return_url_host']).strip()
+        if not raw or _is_disabled_option(raw):
+            return ''
+        return raw
+    if spec is not None and hasattr(spec, 'resolve_return_url_host'):
+        return str(spec.resolve_return_url_host('') or '').strip()
+    return ''
 UPI_SCHEME_RE = re.compile('upi://pay[^\\s\\"\'<>]*', re.I)
 STRIPE_HOSTED_RE = re.compile('https://hooks\\.stripe\\.com/redirect/[^\\s\\"\'<>]+', re.I)
 STRIPE_PM_REDIRECT_RE = re.compile('https://pm-redirects\\.stripe\\.com/authorize/[^\\s\\"\'<>]+', re.I)
@@ -490,13 +590,26 @@ def _rt_proxy_from_env() -> str:
         return _parse_rt_proxy_line(line)
     return ''
 
-def resolve_upi_promotion_proxy(base_proxy: str='', *, promotion_region: str=PROMOTION_REGION) -> str:
+def resolve_upi_promotion_proxy(base_proxy: str='', *, promotion_region: str='', override_proxy: str='', rail_id: str='', spec: Any=None) -> str:
     _load_env_file()
+    eff_region = str(promotion_region or '').strip()
+    if not eff_region and spec is not None and hasattr(spec, 'resolve_promotion_region'):
+        eff_region = str(spec.resolve_promotion_region() or '').strip()
+    explicit = str(override_proxy or '').strip()
+    if explicit:
+        return proxy_for_region(explicit, eff_region) if eff_region else explicit
     dedicated = str(os.environ.get('PAYRAIL_PROMOTION_PROXY') or os.environ.get('UPI_LINK_PROMOTION_PROXY') or '').strip()
     if dedicated:
-        return proxy_for_region(dedicated, promotion_region) or dedicated
-    base = str(base_proxy or resolve_upi_proxy()).strip()
-    return proxy_for_region(base, promotion_region) if base else ''
+        return (proxy_for_region(dedicated, eff_region) or dedicated) if eff_region else dedicated
+    base = str(base_proxy or '').strip()
+    if not base:
+        if spec is not None or rail_id:
+            base = str(resolve_rail_proxy(rail_id or getattr(spec, 'rail_id', ''), spec=spec) or '').strip()
+        else:
+            base = str(resolve_upi_proxy() or '').strip()
+    if not base:
+        return ''
+    return proxy_for_region(base, eff_region) if eff_region else base
 
 def _uses_lowercase_proxy_region(proxy: str) -> bool:
     text = str(proxy or '').strip().lower()
@@ -516,7 +629,13 @@ def proxy_for_region(proxy: str, region: str) -> str:
     rewritten = re.sub('region-[A-Za-z]{2}', f'region-{region_val}', proxy)
     if rewritten == proxy and re.search(r'(?i)(?:^|[-_;:])country[-_][A-Za-z]{2}(?=$|[-_;:@/])', proxy):
         rewritten = re.sub(r'(?i)((?:^|[-_;:])country[-_])[A-Za-z]{2}(?=$|[-_;:@/])', rf'\g<1>{region_val}', proxy)
-    if region.upper() != 'JP':
+    keep_state_regions = {
+        r.strip().upper()
+        for r in str(os.environ.get('PAYRAIL_PROXY_KEEP_STATE_REGIONS') or '').split(',')
+        if r.strip()
+    }
+    keep_state_all = str(os.environ.get('PAYRAIL_PROXY_KEEP_STATE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+    if not keep_state_all and region.upper() not in keep_state_regions:
         rewritten = re.sub('-st-[^-:@]+-sid-', '-sid-', rewritten)
     return rewritten
 
@@ -536,9 +655,30 @@ def normalize_access_token(raw: str) -> str:
         except json.JSONDecodeError:
             return ''
         return _find_token(data) or ''
-    if re.search(r'(?:^|[;\s])(?:__Secure-)?next-auth\.session-token=', text):
+    if re.search(r'(?:^|[;\s])(?:__Secure-)?next-auth\.session-token(?:\.\d+)?=', text):
         return ''
     return text
+
+def _reassemble_chunked_session_cookies(items: list[tuple[str, str]]) -> str:
+    by_base: dict[str, dict[int, str]] = {}
+    for raw_name, raw_val in items:
+        name = str(raw_name or '').strip()
+        val = str(raw_val or '').strip()
+        if not name or not val:
+            continue
+        for base in SESSION_COOKIE_NAMES:
+            if name == base:
+                return val
+            prefix = f'{base}.'
+            if name.startswith(prefix):
+                suffix = name[len(prefix):]
+                if suffix.isdigit():
+                    by_base.setdefault(base, {})[int(suffix)] = val
+    for base in SESSION_COOKIE_NAMES:
+        chunks = by_base.get(base)
+        if chunks:
+            return ''.join(chunks[idx] for idx in sorted(chunks))
+    return ''
 
 def _find_session_token_in_obj(value: Any) -> str:
     if isinstance(value, dict):
@@ -551,11 +691,25 @@ def _find_session_token_in_obj(value: Any) -> str:
             val = value.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
+        chunk_pairs: list[tuple[str, str]] = []
+        for k, v in value.items():
+            if isinstance(v, str) and v.strip():
+                chunk_pairs.append((str(k), v))
+        assembled = _reassemble_chunked_session_cookies(chunk_pairs)
+        if assembled:
+            return assembled
         for item in value.values():
             found = _find_session_token_in_obj(item)
             if found:
                 return found
     elif isinstance(value, list):
+        cookie_pairs: list[tuple[str, str]] = []
+        for item in value:
+            if isinstance(item, dict) and 'name' in item and 'value' in item:
+                cookie_pairs.append((str(item.get('name') or ''), str(item.get('value') or '')))
+        assembled = _reassemble_chunked_session_cookies(cookie_pairs)
+        if assembled:
+            return assembled
         for item in value:
             found = _find_session_token_in_obj(item)
             if found:
@@ -572,14 +726,19 @@ def _extract_session_token_from_raw(raw: str) -> str:
         except json.JSONDecodeError:
             return ''
         return _find_session_token_in_obj(data)
+    pairs = re.findall(r'(?:^|[;\s])((?:__Secure-)?next-auth\.session-token(?:\.\d+)?)=([^;\s]+)', text)
+    if pairs:
+        assembled = _reassemble_chunked_session_cookies(pairs)
+        if assembled:
+            return assembled
     m = re.search(r'(?:^|[;\s])(?:__Secure-)?next-auth\.session-token=([^;\s]+)', text)
     return m.group(1).strip() if m else ''
 
-def _refresh_access_token_from_session(session_token: str, proxy: str, device_id: str) -> str:
+def _refresh_session_metadata(session_token: str, proxy: str, device_id: str) -> dict[str, Any]:
     from curl_cffi import requests as cr
     token = str(session_token or '').strip()
     if not token:
-        return ''
+        return {}
     proxy_url = str(proxy or '').strip()
     session = cr.Session(impersonate='chrome131')
     session.trust_env = False
@@ -589,27 +748,65 @@ def _refresh_access_token_from_session(session_token: str, proxy: str, device_id
         except Exception:
             pass
     try:
-        r = session.get('https://chatgpt.com/api/auth/session', headers={'Accept': 'application/json', 'Referer': 'https://chatgpt.com/', 'Origin': 'https://chatgpt.com', 'oai-device-id': device_id}, proxies={'http': proxy_url, 'https': proxy_url} if proxy_url else None, timeout=30)
+        r = session.get('https://chatgpt.com/api/auth/session?refresh=true', headers={'Accept': 'application/json', 'Referer': 'https://chatgpt.com/', 'Origin': 'https://chatgpt.com', 'oai-device-id': device_id}, proxies={'http': proxy_url, 'https': proxy_url} if proxy_url else None, timeout=30)
         if r.status_code != 200:
-            return ''
+            return {}
         data = r.json() if r.text else {}
         if not isinstance(data, dict):
-            return ''
-        return str(data.get('accessToken') or '').strip()
+            return {}
+        access_token = str(data.get('accessToken') or '').strip()
+        rotated_pairs: list[tuple[str, str]] = []
+        try:
+            jar = getattr(session.cookies, 'jar', None)
+            if jar is not None:
+                for c in jar:
+                    cname = str(getattr(c, 'name', '') or '').strip()
+                    cval = str(getattr(c, 'value', '') or '').strip()
+                    if cname and cval:
+                        rotated_pairs.append((cname, cval))
+            elif hasattr(session.cookies, 'items'):
+                for cname, cval in session.cookies.items():
+                    rotated_pairs.append((str(cname), str(cval)))
+        except Exception:
+            pass
+        new_session_token = _reassemble_chunked_session_cookies(rotated_pairs) or token
+        user_obj = data.get('user') if isinstance(data.get('user'), dict) else {}
+        account_obj = data.get('account') if isinstance(data.get('account'), dict) else {}
+        return {
+            'session': data,
+            'accessToken': access_token,
+            'sessionToken': new_session_token,
+            'planType': str(account_obj.get('planType') or data.get('planType') or '').strip(),
+            'email': str(user_obj.get('email') or '').strip(),
+            'account_id': str(account_obj.get('id') or (_jwt_account_id(access_token) if access_token else '') or '').strip(),
+            'session_rotated': bool(new_session_token and new_session_token != token),
+        }
     except Exception:
-        return ''
+        return {}
     finally:
         session.close()
 
-def resolve_upi_access_token(raw: str, proxy: str='', *, region: str='IN') -> str:
+def _refresh_access_token_from_session(session_token: str, proxy: str, device_id: str) -> str:
+    meta = _refresh_session_metadata(session_token, proxy, device_id)
+    return str(meta.get('accessToken') or '').strip()
+
+def resolve_upi_access_token(raw: str, proxy: str='', *, region: str='', spec: Any=None) -> str:
     token = normalize_access_token(raw)
     session_token = _extract_session_token_from_raw(raw)
     if not token and not session_token:
         return ''
-    proxy_url = str(proxy or resolve_upi_proxy() or '').strip()
+    eff_region = str(region or (getattr(spec, 'country', '') if spec is not None else '') or '').strip().upper()
+    if proxy:
+        proxy_url = str(proxy).strip()
+    elif spec is not None:
+        proxy_url = str(resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
+    else:
+        proxy_url = str(resolve_upi_proxy() or '').strip()
     if not proxy_url:
         return token
-    client = UpiHttpClient(proxy_url, region=region)
+    accept_lang = getattr(spec, 'accept_language', '') if spec is not None else ''
+    browser_loc = getattr(spec, 'browser_locale', '') if spec is not None else ''
+    client = UpiHttpClient(proxy_url, region=eff_region, accept_language=accept_lang, locale=browser_loc)
     try:
         if token:
             st, _, _ = client.request('GET', 'https://chatgpt.com/backend-api/me', headers=_chatgpt_headers(client, token), proxy=proxy_url)
@@ -681,15 +878,19 @@ def _jwt_email(token: str) -> str:
     email = str(data.get('email') or data.get('preferred_username') or '').strip()
     return email if '@' in email else 'buyer@example.com'
 
-def _fetch_promo_coupon_state(token: str, proxy: str, *, coupon: str=UPI_PROMO_COUPON, promo_region: str=PROMOTION_REGION) -> str:
-    client = _spawn_region_client(proxy, promo_region, promotion=True)
+def _fetch_promo_coupon_state(token: str, proxy: str, *, coupon: str='', promo_region: str='', spec: Any=None, override_proxy: str='') -> str:
+    eff_coupon = str(coupon or _resolve_promo_coupon(spec) or '').strip()
+    eff_region = str(promo_region or (spec.resolve_promotion_region() if spec is not None and hasattr(spec, 'resolve_promotion_region') else '') or '').strip()
+    if not eff_coupon:
+        return 'unknown'
+    client = _spawn_region_client(proxy, eff_region, promotion=True, override_proxy=override_proxy, spec=spec)
     try:
         headers = _chatgpt_headers(client, token, promotion=True)
         account_id = _jwt_account_id(token)
         if account_id:
             headers['ChatGPT-Account-Id'] = account_id
-        promo_proxy = client.base_proxy or resolve_upi_promotion_proxy(proxy, promotion_region=promo_region)
-        url = f'https://chatgpt.com/backend-api/promo_campaign/check_coupon?coupon={coupon}&is_coupon_from_query_param=true'
+        promo_proxy = client.base_proxy or resolve_upi_promotion_proxy(proxy, promotion_region=eff_region, override_proxy=override_proxy, spec=spec)
+        url = f'https://chatgpt.com/backend-api/promo_campaign/check_coupon?coupon={quote(eff_coupon, safe="")}&is_coupon_from_query_param=true'
         status, text, _ = client.request('GET', url, headers=headers, proxy=promo_proxy)
         if status >= 400:
             return 'unknown'
@@ -711,13 +912,14 @@ def _fetch_promo_coupon_state(token: str, proxy: str, *, coupon: str=UPI_PROMO_C
     finally:
         client.close()
 
-def _assert_upi_promo_eligible(token: str, proxy: str, *, state: str | None=None, rail_id: str='upi') -> None:
-    resolved = state if state is not None else _fetch_promo_coupon_state(token, proxy)
+def _assert_upi_promo_eligible(token: str, proxy: str, *, state: str | None=None, rail_id: str='', coupon: str='', promo_region: str='', spec: Any=None, override_proxy: str='') -> None:
+    eff_rail = str(rail_id or getattr(spec, 'rail_id', '') or 'rail').strip()
+    resolved = state if state is not None else _fetch_promo_coupon_state(token, proxy, coupon=coupon, promo_region=promo_region, spec=spec, override_proxy=override_proxy)
     if resolved in ('eligible', 'unknown'):
         return
     if resolved == 'already_redeemed':
-        raise RuntimeError(f'{rail_id} promo already redeemed')
-    raise RuntimeError(f'{rail_id} promo not eligible: state={resolved}')
+        raise RuntimeError(f'{eff_rail} promo already redeemed')
+    raise RuntimeError(f'{eff_rail} promo not eligible: state={resolved}')
 
 def _pick_india_chrome_profile() -> dict[str, Any]:
     order = list(IN_CHROME_PROFILES)
@@ -740,10 +942,10 @@ def _pick_india_chrome_profile() -> dict[str, Any]:
 
 class UpiHttpClient:
 
-    def __init__(self, proxy: str, *, region: str='IN', accept_language: str='', locale: str=''):
+    def __init__(self, proxy: str, *, region: str='', accept_language: str='', locale: str=''):
         self.base_proxy = str(proxy or '').strip()
         self.proxy = self.base_proxy
-        self.region = str(region or 'IN').upper()
+        self.region = str(region or '').strip().upper()
         profile = _pick_india_chrome_profile()
         major = int(profile['major'])
         build = int(profile['build'])
@@ -753,7 +955,7 @@ class UpiHttpClient:
         self.ua = f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{self.chrome_full} Safari/537.36'
         self.sec_ch_ua = str(profile['sec_ch_ua'])
         self.sec_ch_ua_platform = '"Windows"'
-        default_accept, default_locale = COUNTRY_LOCALES.get(self.region, (IN_ACCEPT_LANGUAGE, IN_BROWSER_LOCALE))
+        default_accept, default_locale = _country_locale_defaults(self.region)
         self.accept_language = accept_language or default_accept
         self.locale = locale or default_locale
         self.device_id = str(uuid.uuid4())
@@ -845,20 +1047,21 @@ def _merged_cookie_header(client: Any, extra_cookie: str='') -> str:
     return '; '.join(f'{k}={v}' for k, v in cookies_map.items())
 
 def _chatgpt_headers(client: UpiHttpClient, token: str, *, promotion: bool=False, session_id: str='', cookie_header: str='') -> dict[str, str]:
-    accept_language = VN_ACCEPT_LANGUAGE if promotion else client.accept_language
-    browser_locale = VN_BROWSER_LOCALE if promotion else client.locale
+    accept_language = client.accept_language
+    browser_locale = client.locale
     oai_sid = str(session_id or getattr(client, 'oai_session_id', '') or str(uuid.uuid4()))
     return {'user-agent': client.ua, 'accept': '*/*', 'accept-language': accept_language, 'authorization': f'Bearer {token}', 'origin': 'https://chatgpt.com', 'referer': 'https://chatgpt.com/', 'content-type': 'application/json', 'oai-device-id': client.device_id, 'oai-language': browser_locale, 'oai-session-id': oai_sid, 'oai-client-version': CHATGPT_CLIENT_VERSION, 'oai-client-build-number': CHATGPT_CLIENT_BUILD, 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform, 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors', 'sec-fetch-site': 'same-origin', 'cookie': _merged_cookie_header(client, cookie_header)}
 
-def _spawn_region_client(base_proxy: str, region: str, *, fresh_sid: bool=False, promotion: bool=False, accept_language: str='', locale: str='') -> UpiHttpClient:
-    region = str(region or 'IN').upper()
+def _spawn_region_client(base_proxy: str, region: str, *, fresh_sid: bool=False, promotion: bool=False, accept_language: str='', locale: str='', override_proxy: str='', spec: Any=None) -> UpiHttpClient:
+    eff_region = str(region or (getattr(spec, 'country', '') if spec is not None else '') or '').strip().upper()
     if promotion:
-        proxy = resolve_upi_promotion_proxy(base_proxy, promotion_region=region)
+        proxy = resolve_upi_promotion_proxy(base_proxy, promotion_region=eff_region, override_proxy=override_proxy, spec=spec)
     else:
-        proxy = proxy_for_region(base_proxy, region) or base_proxy
+        source_proxy = str(override_proxy or base_proxy or '').strip()
+        proxy = (proxy_for_region(source_proxy, eff_region) or source_proxy) if eff_region else source_proxy
         if fresh_sid:
             proxy = _proxy_with_fresh_sid(proxy)
-    return UpiHttpClient(proxy, region=region, accept_language=accept_language, locale=locale)
+    return UpiHttpClient(proxy, region=eff_region, accept_language=accept_language, locale=locale)
 
 def _warmup_india_client(client: UpiHttpClient, token: str, proxy: str) -> None:
     headers = _chatgpt_headers(client, token)
@@ -877,8 +1080,15 @@ def _target_headers(base: dict[str, str], path: str, referer: str) -> dict[str, 
 def _stripe_headers(client: UpiHttpClient) -> dict[str, str]:
     return {'user-agent': client.ua, 'accept-language': client.accept_language, 'origin': 'https://js.stripe.com', 'referer': 'https://js.stripe.com/', 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform}
 
-def _redirect_nav_headers(client: UpiHttpClient) -> dict[str, str]:
-    return {'user-agent': client.ua, 'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8', 'accept-language': client.accept_language, 'referer': 'https://pay.openai.com/', 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform, 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'cross-site', 'upgrade-insecure-requests': '1'}
+def _redirect_nav_headers(client: UpiHttpClient, *, spec: Any=None, referer: str='') -> dict[str, str]:
+    eff_referer = str(referer or '').strip()
+    if not eff_referer and spec is not None and hasattr(spec, 'resolve_return_url_host'):
+        host = str(spec.resolve_return_url_host('') or '').strip()
+        if host:
+            eff_referer = f'https://{host}/'
+    if not eff_referer:
+        eff_referer = 'https://checkout.stripe.com/'
+    return {'user-agent': client.ua, 'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8', 'accept-language': client.accept_language, 'referer': eff_referer, 'sec-ch-ua': client.sec_ch_ua, 'sec-ch-ua-mobile': '?0', 'sec-ch-ua-platform': client.sec_ch_ua_platform, 'sec-fetch-dest': 'document', 'sec-fetch-mode': 'navigate', 'sec-fetch-site': 'cross-site', 'upgrade-insecure-requests': '1'}
 
 def _import_build_sentinel_token():
     """Optional OpenAI sentinel helper. Falls back to bundled QuickJS runner if Node is available."""
@@ -903,19 +1113,23 @@ def _import_build_sentinel_token():
     if not (os.path.isfile(node_bin) or shutil.which(node_bin)):
         return None
 
-    def _quickjs_adapter(session: Any, device_id: str, *, flow: str = 'authorize_continue', **_unused: Any):
-        return get_sentinel_token_via_quickjs(session, device_id, flow=flow)
+    def _quickjs_adapter(session: Any, device_id: str, *, flow: str = 'authorize_continue', page_url: str = '', proxy: str = '', **_unused: Any):
+        return get_sentinel_token_via_quickjs(session, device_id, flow=flow, page_url=page_url, proxy=proxy)
 
     return _quickjs_adapter
 
-def _sentinel_checkout_headers(client: UpiHttpClient) -> dict[str, str]:
+def _sentinel_checkout_headers(client: UpiHttpClient, *, page_url: str = '') -> dict[str, str]:
     """Sentinel headers required by the current payments/checkout create + update endpoints."""
     out: dict[str, str] = {}
     try:
         build_sentinel_token = _import_build_sentinel_token()
         if build_sentinel_token is None:
             return out
-        token = build_sentinel_token(client.session, client.device_id, flow='chatgpt_checkout')
+        resolved_page_url = str(page_url or '').strip() or 'https://chatgpt.com/'
+        try:
+            token = build_sentinel_token(client.session, client.device_id, flow='chatgpt_checkout', page_url=resolved_page_url, proxy=client.proxy)
+        except TypeError:
+            token = build_sentinel_token(client.session, client.device_id, flow='chatgpt_checkout')
         if token:
             out['OpenAI-Sentinel-Token'] = token
             out['OAI-Telemetry'] = '[1,null]'
@@ -926,13 +1140,17 @@ def _sentinel_checkout_headers(client: UpiHttpClient) -> dict[str, str]:
 def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> dict[str, str]:
     out = dict(headers)
     out['x-oai-is-client-observation'] = 'true'
+    page_url = str(headers.get('referer') or headers.get('Referer') or 'https://chatgpt.com/').strip() or 'https://chatgpt.com/'
     try:
         build_sentinel_token = _import_build_sentinel_token()
         if build_sentinel_token is None:
             out['_upi_sentinel_error'] = 'optional chatgpt_rt_oauth module not installed'
             return out
         for flow in ('checkout_session_approval', 'chatgpt_checkout', 'authorize_continue', 'checkout_pay', 'checkout_approve'):
-            token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client.ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client.accept_language, locale=client.locale)
+            try:
+                token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client.ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client.accept_language, locale=client.locale, page_url=page_url, proxy=client.proxy)
+            except TypeError:
+                token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client.ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client.accept_language, locale=client.locale)
             if token:
                 out['OpenAI-Sentinel-Token'] = token
                 out['OAI-Telemetry'] = '[1,null]'
@@ -941,7 +1159,7 @@ def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> 
         if out.get('OpenAI-Sentinel-Token') and not out.get('OpenAI-Sentinel-SO-Token'):
             try:
                 from sentinel_quickjs import get_sentinel_so_token_via_quickjs
-                so_tok = get_sentinel_so_token_via_quickjs(client.session, client.device_id, flow=out.get('_upi_sentinel_flow') or 'checkout_session_approval')
+                so_tok = get_sentinel_so_token_via_quickjs(client.session, client.device_id, flow=out.get('_upi_sentinel_flow') or 'checkout_session_approval', page_url=page_url, proxy=client.proxy)
                 if so_tok:
                     out['OpenAI-Sentinel-SO-Token'] = so_tok
             except Exception:
@@ -1018,9 +1236,12 @@ def _json_or_error(status: int, text: str, label: str) -> dict:
 
 def _spec_regexes(spec: Any) -> tuple:
     if spec is None:
-        return (UPI_SCHEME_RE, STRIPE_UPI_INSTRUCTIONS_RE, STRIPE_HOSTED_RE)
-    import re as _re
-    return tuple(_re.compile(pat, _re.I) for pat in spec.url_patterns)
+        try:
+            from .rail_specs import _GENERIC_PAYMENT_PATTERNS
+        except ImportError:
+            from rail_specs import _GENERIC_PAYMENT_PATTERNS
+        return tuple(re.compile(pat, re.I) for pat in _GENERIC_PAYMENT_PATTERNS)
+    return tuple(re.compile(pat, re.I) for pat in spec.url_patterns)
 
 def _is_rail_url(url: str, spec: Any=None) -> bool:
     u = str(url or '').strip()
@@ -1032,7 +1253,11 @@ def _is_rail_url(url: str, spec: Any=None) -> bool:
     return False
 
 def _is_upi_url(url: str) -> bool:
-    return _is_rail_url(url, None)
+    try:
+        from .rail_specs import UPI_SPEC
+    except ImportError:
+        from rail_specs import UPI_SPEC
+    return _is_rail_url(url, UPI_SPEC)
 
 def _extract_rail_from_text(text: str, spec: Any=None) -> str:
     for regex in _spec_regexes(spec):
@@ -1042,7 +1267,11 @@ def _extract_rail_from_text(text: str, spec: Any=None) -> str:
     return ''
 
 def _extract_upi_from_text(text: str) -> str:
-    return _extract_rail_from_text(text, None)
+    try:
+        from .rail_specs import UPI_SPEC
+    except ImportError:
+        from rail_specs import UPI_SPEC
+    return _extract_rail_from_text(text, UPI_SPEC)
 
 def _payment_page_poll_summary(payload: Any) -> str:
     if not isinstance(payload, dict):
@@ -1079,19 +1308,37 @@ def _find_upi_action_url(value: Any, spec: Any=None) -> str:
     if isinstance(value, dict):
         na = value.get('next_action') or {}
         if isinstance(na, dict):
-            upi = na.get('upi_handle_redirect_or_display_qr_code') or {}
-            if isinstance(upi, dict):
-                hosted = str(upi.get('hosted_instructions_url') or '').strip()
-                if hosted:
-                    return hosted
-                qr = str((upi.get('qr_code') or {}).get('data') or '').strip()
-                if qr.startswith('upi://'):
-                    return qr
+            for action_key in ('upi_handle_redirect_or_display_qr_code', 'display_upi_qr_code'):
+                action = na.get(action_key) or {}
+                if isinstance(action, dict):
+                    hosted = str(action.get('hosted_instructions_url') or '').strip()
+                    if hosted:
+                        return hosted
+                    qr_obj = action.get('qr_code') or {}
+                    if isinstance(qr_obj, dict):
+                        for qr_field in ('data', 'image_url_png', 'image_url_svg'):
+                            qr = str(qr_obj.get(qr_field) or '').strip()
+                            if qr and (_is_rail_url(qr, spec) or qr.lower().startswith('upi://') or qr_field != 'data'):
+                                return qr
             redirect = na.get('redirect_to_url') or {}
             if isinstance(redirect, dict):
                 url = str(redirect.get('url') or '').strip()
                 if _is_rail_url(url, spec) or _is_stripe_intermediate_hop(url):
                     return url
+            for sub_key, sub in na.items():
+                if sub_key in ('type', 'upi_handle_redirect_or_display_qr_code', 'display_upi_qr_code', 'redirect_to_url'):
+                    continue
+                if isinstance(sub, dict):
+                    for field in ('hosted_instructions_url', 'hosted_voucher_url', 'redirect_url', 'mobile_app_redirect_url', 'native_url', 'url'):
+                        cand = str(sub.get(field) or '').strip()
+                        if cand and (_is_rail_url(cand, spec) or _is_stripe_intermediate_hop(cand)):
+                            return cand
+                    qr_obj = sub.get('qr_code') or {}
+                    if isinstance(qr_obj, dict):
+                        for qr_field in ('data', 'image_url_png', 'image_url_svg'):
+                            qr = str(qr_obj.get(qr_field) or '').strip()
+                            if qr and (_is_rail_url(qr, spec) or qr_field != 'data'):
+                                return qr
         for key in ('url', 'redirect_url', 'hosted_url'):
             url = str(value.get(key) or '').strip()
             if _is_rail_url(url, spec):
@@ -1146,22 +1393,29 @@ def _stripe_confirm_return_url(
     stripe_hosted_url: str,
     *,
     rail_id: str = '',
-    return_url_host: str = '',
+    return_url_host: str | None = None,
 ) -> str:
     hosted = stripe_hosted_url.strip() or f'https://checkout.stripe.com/c/pay/{cs_id}'
-    target_host = str(return_url_host or '').strip()
-    if not target_host and rail_id:
-        try:
-            from .rail_specs import SPECS
-        except ImportError:
-            from rail_specs import SPECS
-        sp = SPECS.get(rail_id.lower())
-        if sp is not None:
-            target_host = sp.resolve_return_url_host()
+    if return_url_host is None:
+        target_host = ''
+        if rail_id:
+            try:
+                from .rail_specs import SPECS
+            except ImportError:
+                from rail_specs import SPECS
+            sp = SPECS.get(rail_id.lower())
+            if sp is not None:
+                target_host = sp.resolve_return_url_host()
+    else:
+        raw_host = str(return_url_host).strip()
+        target_host = '' if _is_disabled_option(raw_host) else raw_host
     if target_host and hosted.startswith('https://checkout.stripe.com'):
         hosted = f'https://{target_host}' + hosted[len('https://checkout.stripe.com'):]
     parsed = urlparse(hosted)
-    if parsed.hostname not in ('pay.openai.com', 'checkout.stripe.com', target_host):
+    allowed_hosts = {'checkout.stripe.com'}
+    if target_host:
+        allowed_hosts.add(target_host)
+    if parsed.hostname not in allowed_hosts:
         return hosted
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     if 'success_return_url' not in query:
@@ -1169,13 +1423,15 @@ def _stripe_confirm_return_url(
     new_query = urlencode(query)
     return parsed._replace(query=new_query).geturl()
 
-def _stripe_poll_form(stripe_pk: str, *, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> dict[str, str]:
-    return {'elements_session_client[client_betas][0]': 'custom_checkout_server_updates_1', 'elements_session_client[client_betas][1]': 'custom_checkout_manual_approval_1', 'elements_session_client[elements_init_source]': 'custom_checkout', 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[session_id]': elements_session_id or f'elements_session_{uuid.uuid4().hex[:11]}', 'elements_session_client[stripe_js_id]': stripe_js_id or str(uuid.uuid4()), 'elements_session_client[locale]': locale or 'en', 'elements_session_client[is_aggregation_expected]': 'false', 'elements_options_client[saved_payment_method][enable_save]': 'never', 'elements_options_client[saved_payment_method][enable_redisplay]': 'never', 'key': stripe_pk, '_stripe_version': STRIPE_VERSION}
+def _stripe_poll_form(stripe_pk: str, *, elements_session_id: str='', stripe_js_id: str='', locale: str='en', stripe_version: str='') -> dict[str, str]:
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version()
+    return {'elements_session_client[client_betas][0]': 'custom_checkout_server_updates_1', 'elements_session_client[client_betas][1]': 'custom_checkout_manual_approval_1', 'elements_session_client[elements_init_source]': 'custom_checkout', 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[session_id]': elements_session_id or f'elements_session_{uuid.uuid4().hex[:11]}', 'elements_session_client[stripe_js_id]': stripe_js_id or str(uuid.uuid4()), 'elements_session_client[locale]': locale or 'en', 'elements_session_client[is_aggregation_expected]': 'false', 'elements_options_client[saved_payment_method][enable_save]': 'never', 'elements_options_client[saved_payment_method][enable_redisplay]': 'never', 'key': stripe_pk, '_stripe_version': eff_stripe_version}
 
-def _stripe_init_form(stripe_pk: str, spec: Any=None) -> dict[str, str]:
-    form = _stripe_poll_form(stripe_pk)
-    form['browser_locale'] = spec.browser_locale if spec is not None else 'en-IN'
-    form['browser_timezone'] = spec.timezone if spec is not None else 'Asia/Kolkata'
+def _stripe_init_form(stripe_pk: str, spec: Any=None, *, stripe_version: str='') -> dict[str, str]:
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec)
+    form = _stripe_poll_form(stripe_pk, stripe_version=eff_stripe_version)
+    form['browser_locale'] = spec.browser_locale if spec is not None else 'en'
+    form['browser_timezone'] = spec.timezone if spec is not None else 'UTC'
     return form
 
 def extract_upi_link(
@@ -1191,14 +1447,14 @@ def extract_upi_link(
         from .rail_specs import UPI_SPEC
     except ImportError:
         from rail_specs import UPI_SPEC
-    opts = dict(options or {})
+    opts = _normalize_options(options)
     spec = (spec or UPI_SPEC).with_overrides(opts)
     proxy_url = str(proxy or opts.get('proxy') or resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
     if not proxy_url:
         raise RuntimeError(f'proxy is required for {spec.rail_id} extraction')
     raw_session = str(access_token or '').strip()
     orig_token = normalize_access_token(raw_session)
-    token = resolve_upi_access_token(raw_session, proxy_url, region=spec.country)
+    token = resolve_upi_access_token(raw_session, proxy_url, region=spec.country, spec=spec)
     if not token:
         raise ValueError('Access Token is required')
     steps: list[dict[str, str]] = []
@@ -1213,12 +1469,13 @@ def extract_upi_link(
                 pass
     if token != orig_token:
         step('session refresh', 'ok', 'accessToken refreshed via sessionToken')
-    for attempt in range(1, MAX_REBUILD_ATTEMPTS + 1):
+    max_attempts = _resolve_positive_int(opts.get('retry_count'), MAX_REBUILD_ATTEMPTS, minimum=1, maximum=10)
+    for attempt in range(1, max_attempts + 1):
         if attempt > 1:
-            step('rebuild checkout', 'info', f'attempt {attempt}/{MAX_REBUILD_ATTEMPTS}')
+            step('rebuild checkout', 'info', f'attempt {attempt}/{max_attempts}')
         client = UpiHttpClient(proxy_url, region=spec.country, accept_language=spec.accept_language, locale=spec.browser_locale)
         try:
-            result = _run_upi_attempt(client, token, step, steps, spec=spec, options=opts)
+            result = _run_upi_attempt(client, token, step, steps, spec=spec, options=opts, job_id=job_id)
             result['steps'] = steps
             return result
         except Exception as exc:
@@ -1226,7 +1483,7 @@ def extract_upi_link(
             detail = str(exc)
             if 'blocked by risk control' in detail.lower():
                 raise
-            if not _is_rebuild_retryable(exc) or attempt >= MAX_REBUILD_ATTEMPTS:
+            if not _is_rebuild_retryable(exc) or attempt >= max_attempts:
                 raise
             step('rebuild retry', 'warn', detail)
             _human_pause('long')
@@ -1267,7 +1524,7 @@ def _pool_approve_attempt(
 
 
 def _resolve_pool_config(spec: Any, options: dict[str, Any] | None = None) -> tuple[int, int]:
-    opts = options if isinstance(options, dict) else {}
+    opts = _normalize_options(options)
     rid = str(getattr(spec, 'rail_id', '') or '').strip().upper()
 
     def _pick_int(opt_key: str, env_base: str) -> int:
@@ -1349,7 +1606,7 @@ def _oaics_headers(
 ) -> dict[str, str]:
     hdrs = _target_headers(_chatgpt_headers(client, token), path, referer)
     if with_sentinel:
-        hdrs.update(_sentinel_checkout_headers(client))
+        hdrs.update(_sentinel_checkout_headers(client, page_url=referer))
     if attestation:
         hdrs['oai-web-deployment-attestation'] = attestation
     if account_id:
@@ -1503,7 +1760,10 @@ def _oaics_elements_session(
     proxy: str,
     *,
     spec: Any,
+    stripe_version: str = '',
+    options: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, options)
     es_params: dict[str, str] = {
         'type': 'deferred_intent',
         'deferred_intent[mode]': 'subscription',
@@ -1513,7 +1773,7 @@ def _oaics_elements_session(
         'customer_session_client_secret': customer_secret,
         'stripe_js_id': stripe_js_id,
         'key': pk,
-        '_stripe_version': STRIPE_VERSION,
+        '_stripe_version': eff_stripe_version,
         'elements_init_source': 'stripe.elements',
         'referrer_host': 'chatgpt.com',
         'locale': (spec.browser_locale or 'en').split('-')[0],
@@ -1544,11 +1804,14 @@ def _oaics_confirmation_token(
     proxy: str,
     *,
     spec: Any,
+    stripe_version: str = '',
+    options: dict[str, Any] | None = None,
 ) -> str:
     sid = uuid.uuid4().hex
     hdrs = _stripe_headers(client)
     hdrs['authorization'] = f'Bearer {pk}'
     hdrs['accept'] = 'application/json'
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, options)
     form: dict[str, str] = {
         'payment_method_data[type]': spec.payment_method_type,
         'payment_method_data[billing_details][name]': billing.name,
@@ -1565,7 +1828,7 @@ def _oaics_confirmation_token(
         'guid': sid,
         'muid': sid,
         'sid': sid,
-        '_stripe_version': STRIPE_VERSION,
+        '_stripe_version': eff_stripe_version,
         'client_attribution_metadata[client_session_id]': stripe_js_id,
         'client_attribution_metadata[elements_session_id]': elements_session_id,
         'client_attribution_metadata[merchant_integration_source]': 'elements',
@@ -1576,6 +1839,17 @@ def _oaics_confirmation_token(
         form['payment_method_data[billing_details][phone]'] = billing.phone
     if elements_config_id:
         form['client_attribution_metadata[elements_session_config_id]'] = elements_config_id
+    try:
+        try:
+            from .gopay_runtime import apply_runtime_fingerprint
+        except ImportError:
+            from gopay_runtime import apply_runtime_fingerprint
+        fp_overrides = dict(options or {})
+        if eff_stripe_version and not fp_overrides.get('stripe_version'):
+            fp_overrides['stripe_version'] = eff_stripe_version
+        apply_runtime_fingerprint(form, rail_id=spec.rail_id, overrides=fp_overrides)
+    except ImportError:
+        pass
     st, text, _ = client.request(
         'POST', 'https://api.stripe.com/v1/confirmation_tokens',
         headers=hdrs, form=form, proxy=proxy,
@@ -1637,8 +1911,11 @@ def _run_oaics_elements_path(
     opts: dict[str, Any],
     attestation: str = '',
     account_id: str = '',
+    stripe_version: str = '',
+    job_id: str = '',
 ) -> dict[str, Any]:
     _, extract_redirect_candidate = _import_oaics_runtime()
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, opts)
     customer_secret = _first_string(state, ['customer_session_client_secret'])
     pk = _first_string(state, ['publishable_key']) or stripe_pk
     if not customer_secret:
@@ -1658,7 +1935,7 @@ def _run_oaics_elements_path(
     referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
     email = _jwt_email(token)
     billing_overrides = opts.get('billing') if isinstance(opts.get('billing'), dict) else None
-    billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides)
+    billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides, seed=job_id or None)
 
     taxes_data = _oaics_submit_taxes(
         client, token, cs_id, processor_entity, referer, checkout_proxy,
@@ -1673,11 +1950,12 @@ def _run_oaics_elements_path(
 
     stripe_js_id = str(uuid.uuid4())
     elements_session_id, elements_config_id = _oaics_elements_session(
-        client, pk, customer_secret, amount, stripe_js_id, checkout_proxy, spec=spec,
+        client, pk, customer_secret, amount, stripe_js_id, checkout_proxy,
+        spec=spec, stripe_version=eff_stripe_version, options=opts,
     )
     step('oaics-a elements session', 'ok', f'sid={elements_session_id[:18]}; cfg={elements_config_id[:12]}')
 
-    return_url_host = spec.resolve_return_url_host(str(opts.get('return_url_host') or ''))
+    return_url_host = _resolve_return_url_host(spec, opts)
     base_return_url = _first_string(state, ['return_url', 'success_url']) or _chatgpt_success_return_url(cs_id, processor_entity)
     return_url = (
         _stripe_confirm_return_url(cs_id, processor_entity, base_return_url, rail_id=spec.rail_id, return_url_host=return_url_host)
@@ -1686,7 +1964,8 @@ def _run_oaics_elements_path(
     )
 
     ctoken_id = _oaics_confirmation_token(
-        client, pk, billing, email, return_url, stripe_js_id, elements_session_id, elements_config_id, checkout_proxy, spec=spec,
+        client, pk, billing, email, return_url, stripe_js_id, elements_session_id, elements_config_id, checkout_proxy,
+        spec=spec, stripe_version=eff_stripe_version, options=opts,
     )
     step('oaics-a confirmation token', 'ok', ctoken_id)
 
@@ -1799,6 +2078,8 @@ def _run_oaics_flow(
     opts: dict[str, Any],
     attestation: str = '',
     account_id: str = '',
+    stripe_version: str = '',
+    job_id: str = '',
 ) -> dict[str, Any]:
     state: dict[str, Any] | None = None
     state_err = ''
@@ -1824,6 +2105,7 @@ def _run_oaics_flow(
                 client, token, cs_id, processor_entity, stripe_pk, checkout_proxy,
                 state or {}, step, steps,
                 spec=spec, opts=opts, attestation=attestation, account_id=account_id,
+                stripe_version=stripe_version, job_id=job_id,
             )
         except Exception as oaics_a_exc:
             step('oaics-a fallback', 'warn', f'oaics-a failed ({str(oaics_a_exc)[:160]}); retrying via oaics-b')
@@ -1860,8 +2142,10 @@ def _run_upi_attempt(
     *,
     spec: Any,
     options: dict[str, Any] | None = None,
+    job_id: str = '',
 ) -> dict[str, Any]:
-    opts = dict(options or {})
+    opts = _normalize_options(options)
+    stripe_version = _resolve_stripe_version(spec, opts)
     india_base = client.base_proxy
     checkout_proxy = proxy_for_region(india_base, spec.country) or india_base
     headers = _chatgpt_headers(client, token)
@@ -1874,7 +2158,9 @@ def _run_upi_attempt(
     ch = dict(headers)
     ch['x-openai-target-path'] = '/backend-api/payments/checkout'
     ch['x-openai-target-route'] = '/backend-api/payments/checkout'
-    ch.update(_sentinel_checkout_headers(client))
+    ch.update(_sentinel_checkout_headers(client, page_url='https://chatgpt.com/'))
+    attestation = ''
+    account_id = ''
     # webDeploymentAttestation — deployment-level proof exposed in chatgpt.com HTML (~1h valid)
     try:
         try:
@@ -1888,12 +2174,16 @@ def _run_upi_attempt(
             _ws, _wtext, _ = client.request('GET', _warm_url, headers={'accept': 'text/html,application/xhtml+xml', 'user-agent': client.ua}, proxy=checkout_proxy)
             _att = extract_attestation(_wtext)
         if _att:
+            attestation = _att
             ch['oai-web-deployment-attestation'] = _att
         _acct = _rt_account_id(token)
         if _acct:
+            account_id = _acct
             ch['ChatGPT-Account-Id'] = _acct
     except ImportError:
-        pass
+        account_id = _jwt_account_id(token)
+        if account_id:
+            ch['ChatGPT-Account-Id'] = account_id
     # Refresh cookie header after warmup GET so __cf_bm is preserved on checkout create.
     headers['cookie'] = _merged_cookie_header(client)
     ch['cookie'] = headers['cookie']
@@ -1912,14 +2202,16 @@ def _run_upi_attempt(
             client, token, cs_id, processor_entity, stripe_pk, checkout_proxy,
             step, steps,
             spec=spec, opts=opts,
-            attestation=ch.get('oai-web-deployment-attestation', ''),
-            account_id=ch.get('ChatGPT-Account-Id', ''),
+            attestation=attestation,
+            account_id=account_id,
+            stripe_version=stripe_version,
+            job_id=job_id,
         )
 
     _human_pause('med')
 
     def stripe_init(active: UpiHttpClient, proxy: str) -> dict:
-        form = _stripe_init_form(stripe_pk, spec)
+        form = _stripe_init_form(stripe_pk, spec, stripe_version=stripe_version)
         st, body, _ = active.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}/init', headers=_stripe_headers(active), form=form, proxy=proxy)
         data = _json_or_error(st, body, 'stripe init')
         hosted = _first_string(data, ['stripe_hosted_url'])
@@ -1945,8 +2237,8 @@ def _run_upi_attempt(
     )
     if needs_promo_update:
         promo_override = str(opts.get('promotion_proxy') or '').strip()
-        vn_client = _spawn_region_client(promo_override or india_base, promo_region, promotion=True)
-        promotion_proxy = promo_override or vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region)
+        vn_client = _spawn_region_client(india_base, promo_region, promotion=True, override_proxy=promo_override, spec=spec)
+        promotion_proxy = vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region, override_proxy=promo_override, spec=spec)
         promo_headers = _chatgpt_headers(vn_client, token, promotion=True)
         step(f'{promo_region} promo fingerprint', 'ok', f'{promo_region} chrome TLS={vn_client.impersonate}; locale={vn_client.locale}; did={vn_client.device_id[:8]}; proxy={_mask_proxy_summary(promotion_proxy)}')
         _human_pause('short')
@@ -1954,7 +2246,11 @@ def _run_upi_attempt(
         promo_body = {'checkout_session_id': cs_id, 'processor_entity': processor_entity, 'plan_name': checkout_body['plan_name'], 'price_interval': 'month', 'seat_quantity': 1, 'promo_campaign': {'promo_campaign_id': promo_campaign, 'is_coupon_from_query_param': False}}
         try:
             update_headers = _target_headers(promo_headers, '/backend-api/payments/checkout/update', referer)
-            update_headers.update(_sentinel_checkout_headers(vn_client))
+            update_headers.update(_sentinel_checkout_headers(vn_client, page_url=referer))
+            if attestation:
+                update_headers['oai-web-deployment-attestation'] = attestation
+            if account_id:
+                update_headers['ChatGPT-Account-Id'] = account_id
             st, text, _ = vn_client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/update', headers=update_headers, json_body=promo_body, proxy=promotion_proxy)
             promo = _json_or_error(st, text, 'checkout promotion update')
             if promo.get('success') is False:
@@ -1965,13 +2261,13 @@ def _run_upi_attempt(
         step('region handoff', 'info', f'cooling down after {promo_region} promo; spawning fresh {spec.country} identity')
         _human_pause('handoff')
         client.close()
-        india = _spawn_region_client(india_base, spec.country, fresh_sid=True, accept_language=spec.accept_language, locale=spec.browser_locale)
+        india = _spawn_region_client(india_base, spec.country, fresh_sid=True, accept_language=spec.accept_language, locale=spec.browser_locale, spec=spec)
         try:
-            return _run_upi_india_phase(india, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec, options=opts)
+            return _run_upi_india_phase(india, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec, options=opts, attestation=attestation, account_id=account_id, stripe_version=stripe_version, job_id=job_id)
         finally:
             india.close()
     referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
-    return _run_upi_india_phase(client, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec, options=opts)
+    return _run_upi_india_phase(client, token=token, step=step, steps=steps, cs_id=cs_id, processor_entity=processor_entity, stripe_pk=stripe_pk, stripe_init=stripe_init, referer=referer, india_base=india_base, spec=spec, options=opts, attestation=attestation, account_id=account_id, stripe_version=stripe_version, job_id=job_id)
 
 def _run_upi_india_phase(
     client: UpiHttpClient,
@@ -1987,11 +2283,20 @@ def _run_upi_india_phase(
     india_base: str,
     spec: Any,
     options: dict[str, Any] | None = None,
+    attestation: str = '',
+    account_id: str = '',
+    stripe_version: str = '',
+    job_id: str = '',
 ) -> dict[str, Any]:
-    opts = dict(options or {})
+    opts = _normalize_options(options)
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec, opts)
     provider_proxy = client.base_proxy or proxy_for_region(india_base, spec.country) or india_base
     approve_proxy = proxy_for_region(india_base, spec.country) or provider_proxy
     headers = _chatgpt_headers(client, token)
+    if attestation:
+        headers['oai-web-deployment-attestation'] = attestation
+    if account_id:
+        headers['ChatGPT-Account-Id'] = account_id
     step(f'{spec.country} reentry fingerprint', 'ok', f'{spec.country} chrome TLS={client.impersonate}; locale={client.locale}; did={client.device_id[:8]}; proxy={_mask_proxy_summary(provider_proxy)}')
     _warmup_india_client(client, token, provider_proxy)
     headers['cookie'] = _merged_cookie_header(client)
@@ -2007,7 +2312,7 @@ def _run_upi_india_phase(
     _human_pause('med')
     email = _jwt_email(token)
     billing_overrides = opts.get('billing') if isinstance(opts.get('billing'), dict) else None
-    billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides)
+    billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix, overrides=billing_overrides, seed=job_id or None)
     taxes_body = {'checkout_session_id': cs_id, 'checkout_email': email, 'billing_country': spec.country, 'billing_name': billing.name, 'currency': spec.currency, 'tax_id': None, 'processor_entity': processor_entity, 'billing_address': {'line1': billing.line1, 'city': billing.city, 'state': billing.state, 'country': spec.country, 'postal_code': billing.postal}}
     client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/taxes', headers=_target_headers(headers, '/backend-api/payments/checkout/taxes', referer), json_body=taxes_body, proxy=provider_proxy)
     step(f'{spec.rail_id} ChatGPT taxes', 'ok', f'country={spec.country}')
@@ -2043,23 +2348,25 @@ def _run_upi_india_phase(
     elements_session_id = f'elements_session_{uuid.uuid4().hex[:11]}'
     elements_config_id = tax_region_config_id or _first_string(init, ['config_id'])
     try:
-        es_qs = urlencode({
+        es_params: dict[str, str] = {
             'type': 'deferred_intent',
             'deferred_intent[mode]': 'subscription',
             'deferred_intent[amount]': str(amount),
             'deferred_intent[currency]': spec.currency.lower(),
             'deferred_intent[setup_future_usage]': 'off_session',
             'deferred_intent[payment_method_types][0]': 'card',
-            'deferred_intent[payment_method_types][1]': spec.payment_method_type,
             'checkout_session_id': cs_id,
             'stripe_js_id': stripe_js_id,
             'key': stripe_pk,
-            '_stripe_version': STRIPE_VERSION,
+            '_stripe_version': eff_stripe_version,
             'elements_init_source': 'stripe.elements',
             'referrer_host': 'chatgpt.com',
             'locale': (spec.browser_locale or 'en').split('-')[0],
             'browser_timezone': spec.timezone,
-        })
+        }
+        if spec.payment_method_type != 'card':
+            es_params['deferred_intent[payment_method_types][1]'] = spec.payment_method_type
+        es_qs = urlencode(es_params)
         es_st, es_text, _ = client.request('GET', f'https://api.stripe.com/v1/elements/sessions?{es_qs}', headers=_stripe_headers(client), proxy=provider_proxy)
         if es_st == 200:
             es_data = json.loads(es_text or '{}')
@@ -2081,8 +2388,8 @@ def _run_upi_india_phase(
     _human_pause('long')
     sid = uuid.uuid4().hex
     checkout_config_id = tax_region_config_id or _first_string(init, ['config_id'])
-    return_url_host = spec.resolve_return_url_host(str(opts.get('return_url_host') or ''))
-    confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', ''), rail_id=spec.rail_id, return_url_host=return_url_host), '_stripe_version': STRIPE_VERSION, 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'version': STRIPE_RUNTIME_VERSION, 'init_checksum': _first_string(init, ['init_checksum']), 'elements_session_client[session_id]': elements_session_id, 'elements_session_client[stripe_js_id]': stripe_js_id, 'elements_session_client[locale]': (spec.browser_locale or 'en').split('-')[0], 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[is_aggregation_expected]': 'false', 'client_attribution_metadata[client_session_id]': stripe_js_id, 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[elements_session_id]': elements_session_id, 'client_attribution_metadata[elements_session_config_id]': elements_config_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': checkout_config_id, 'link_brand': 'link'}
+    return_url_host = _resolve_return_url_host(spec, opts)
+    confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', ''), rail_id=spec.rail_id, return_url_host=return_url_host), 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'init_checksum': _first_string(init, ['init_checksum']), 'elements_session_client[session_id]': elements_session_id, 'elements_session_client[stripe_js_id]': stripe_js_id, 'elements_session_client[locale]': (spec.browser_locale or 'en').split('-')[0], 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[is_aggregation_expected]': 'false', 'client_attribution_metadata[client_session_id]': stripe_js_id, 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[elements_session_id]': elements_session_id, 'client_attribution_metadata[elements_session_config_id]': elements_config_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': checkout_config_id, 'link_brand': 'link'}
     try:
         try:
             from .gopay_runtime import apply_runtime_fingerprint
@@ -2090,7 +2397,8 @@ def _run_upi_india_phase(
             from gopay_runtime import apply_runtime_fingerprint
         apply_runtime_fingerprint(confirm_form, rail_id=spec.rail_id, overrides=opts)
     except ImportError:
-        pass
+        confirm_form['_stripe_version'] = eff_stripe_version
+        confirm_form['version'] = _resolve_stripe_runtime_version(spec, opts)
     st, text, _ = client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}/confirm', headers=_stripe_headers(client), form=confirm_form, proxy=provider_proxy)
     if st == 400 and 'terms of service' in (text or '').lower() and 'consent[terms_of_service]' not in confirm_form:
         step('stripe confirm tos', 'info', 'retrying confirm with consent[terms_of_service]=accepted')
@@ -2108,7 +2416,7 @@ def _run_upi_india_phase(
 
         pool_hit, pool_detail = _approve_pool(headers, approve_body, approve_proxy, spec, step, options=opts)
         last_approve_detail = pool_detail
-        poll_ctx = {'elements_session_id': elements_session_id, 'stripe_js_id': stripe_js_id, 'locale': (spec.browser_locale or 'en').split('-')[0]}
+        poll_ctx = {'elements_session_id': elements_session_id, 'stripe_js_id': stripe_js_id, 'locale': (spec.browser_locale or 'en').split('-')[0], 'stripe_version': eff_stripe_version}
         if pool_hit:
             polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec, **poll_ctx)
             if polled:
@@ -2118,8 +2426,9 @@ def _run_upi_india_phase(
             else:
                 step('approve pool redirect', 'warn', 'approved but redirect not ready; falling back to sequential retry')
 
+        max_approve = _resolve_positive_int(opts.get('setup_retry'), MAX_APPROVE_ATTEMPTS, minimum=1, maximum=20)
         if not approved:
-            for i in range(1, MAX_APPROVE_ATTEMPTS + 1):
+            for i in range(1, max_approve + 1):
                 current_approve_proxy = approve_proxy if i == 1 else _proxy_with_fresh_sid(approve_proxy)
                 _human_pause('short' if i == 1 else 'med')
                 client.request('POST', 'https://chatgpt.com/backend-api/sentinel/ping', headers=_target_headers(headers, '/backend-api/sentinel/ping', 'https://chatgpt.com/'), json_body={}, proxy=current_approve_proxy)
@@ -2130,13 +2439,13 @@ def _run_upi_india_phase(
                 has_sentinel = bool(current_approve_headers.get('OpenAI-Sentinel-Token') or current_approve_headers.get('openai-sentinel-token'))
                 step('approve sentinel', 'ok' if has_sentinel else 'warn', f"attached flow={sentinel_flow}; len={len((current_approve_headers.get('OpenAI-Sentinel-Token') or current_approve_headers.get('openai-sentinel-token') or ''))}" if has_sentinel else f"missing sentinel; err={sentinel_err or 'empty token'}")
                 if i > 1:
-                    step('approve retry', 'info', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}; fresh sid + sentinel')
+                    step('approve retry', 'info', f'attempt {i}/{max_approve}; fresh sid + sentinel')
                 st, text, _ = client.request('POST', 'https://chatgpt.com/backend-api/payments/checkout/approve', headers=current_approve_headers, json_body=approve_body, proxy=current_approve_proxy)
                 payload = _json_or_error(st, text, 'chatgpt approve')
                 result = _first_string(payload, ['result', 'status', 'state'])
                 last_approve_detail = f"result={result or 'empty'}; body={text[:240]}"
                 if result == 'approved':
-                    step('approve', 'ok', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}')
+                    step('approve', 'ok', f'attempt {i}/{max_approve}')
                     polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec, **poll_ctx)
                     if polled:
                         stripe_redirect = polled
@@ -2156,7 +2465,7 @@ def _run_upi_india_phase(
             if not approved:
                 raise RuntimeError(f'chatgpt approve failed after retries: {last_approve_detail}')
     if not stripe_redirect:
-        stripe_redirect = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=(spec.browser_locale or 'en').split('-')[0])
+        stripe_redirect = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=(spec.browser_locale or 'en').split('-')[0], stripe_version=eff_stripe_version)
     long_url = _resolve_external_redirect(client, stripe_redirect, provider_proxy, spec=spec) or stripe_redirect
     step('provider redirect', 'ok', long_url)
     return {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id, 'billing_country': spec.country, 'currency': spec.currency, 'payment_method_id': pm_id, 'amount': amount, 'rail_id': spec.rail_id}
@@ -2173,18 +2482,19 @@ def _is_rebuild_retryable(exc: Exception) -> bool:
         return True
     return any((code in detail for code in ('502', '503', '504')))
 
-def _poll_upi_redirect_after_approve(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, step: Any, spec: Any=None, *, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> str:
-    url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=APPROVED_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.0, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
+def _poll_upi_redirect_after_approve(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, step: Any, spec: Any=None, *, elements_session_id: str='', stripe_js_id: str='', locale: str='en', stripe_version: str='') -> str:
+    url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=APPROVED_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.0, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale, stripe_version=stripe_version)
     if url:
         return url
     step('stripe redirect wait', 'info', f'phase1={APPROVED_REDIRECT_POLL_ATTEMPTS} done; polling up to {MAX_REDIRECT_POLL_ATTEMPTS} more on same cs')
-    return _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=MAX_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.2, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
+    return _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=MAX_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.2, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale, stripe_version=stripe_version)
 
-def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, *, max_attempts: int | None=None, sleep_sec: float=1.2, quiet: bool=False, spec: Any=None, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> str:
+def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, *, max_attempts: int | None=None, sleep_sec: float=1.2, quiet: bool=False, spec: Any=None, elements_session_id: str='', stripe_js_id: str='', locale: str='en', stripe_version: str='') -> str:
     try:
         from .poll_fallback import (
             StripePollFailure,
             build_intent_url,
+            extract_intent_client_secret,
             extract_intent_id,
             extract_intent_redirect,
             inspect_poll_payload,
@@ -2193,12 +2503,14 @@ def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, ste
         from poll_fallback import (
             StripePollFailure,
             build_intent_url,
+            extract_intent_client_secret,
             extract_intent_id,
             extract_intent_redirect,
             inspect_poll_payload,
         )
 
-    form = _stripe_poll_form(stripe_pk, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
+    eff_stripe_version = str(stripe_version or '').strip() or _resolve_stripe_version(spec)
+    form = _stripe_poll_form(stripe_pk, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale, stripe_version=eff_stripe_version)
     last_summary = ''
     attempts = int(max_attempts or MAX_REDIRECT_POLL_ATTEMPTS)
     for attempt in range(1, attempts + 1):
@@ -2217,11 +2529,11 @@ def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, ste
         kind, intent_id = extract_intent_id(payload)
         if kind and intent_id:
             try:
+                intent_secret = extract_intent_client_secret(payload)
                 intent_st, intent_text, _ = client.request(
                     'GET',
-                    build_intent_url(kind, intent_id, stripe_pk),
+                    build_intent_url(kind, intent_id, stripe_pk, intent_secret),
                     headers=_stripe_headers(client),
-                    form=form,
                     proxy=provider_proxy,
                 )
                 if intent_st == 200:
@@ -2255,7 +2567,7 @@ def _resolve_external_redirect(client: UpiHttpClient, redirect_url: str, provide
             break
         if _is_terminal_rail_url(current, spec):
             return current
-        st, text, hdrs = client.request('GET', current, headers=_redirect_nav_headers(client), allow_redirects=False, proxy=provider_proxy)
+        st, text, hdrs = client.request('GET', current, headers=_redirect_nav_headers(client, spec=spec), allow_redirects=False, proxy=provider_proxy)
         location = hdrs.get('location', '').strip()
         if st in (301, 302, 303, 307, 308) and location:
             next_url = urljoin(current, location)
@@ -2299,11 +2611,11 @@ def _run_job(
     from .upi_link_admin_service import finalize_upi_link_record
     from .portal_tools_service import sanitize_upi_extract_message
     from .rail_specs import UPI_SPEC
-    opts = dict(options or {})
+    opts = _normalize_options(options)
     spec = (spec or UPI_SPEC).with_overrides(opts)
     promo_region = spec.resolve_promotion_region()
     promo_override = str(opts.get('promotion_proxy') or '').strip()
-    promo_proxy = (promo_override or resolve_upi_promotion_proxy(proxy, promotion_region=promo_region)) if promo_region else ''
+    promo_proxy = resolve_upi_promotion_proxy(proxy, promotion_region=promo_region, override_proxy=promo_override, spec=spec) if promo_region else ''
     debug_ctx = {
         'rail_id': spec.rail_id,
         'checkout_region': spec.country,
@@ -2356,14 +2668,14 @@ def start_rail_extract(
 ) -> dict[str, Any]:
     from .upi_link_admin_service import insert_upi_link_record
     from .rail_specs import get_spec
-    opts = dict(options or {})
+    opts = _normalize_options(options)
     base_spec = spec if spec is not None else get_spec(rail_id)
     effective_spec = base_spec.with_overrides(opts)
     raw_session = str(access_token or '').strip()
     resolved_proxy = str(proxy or opts.get('proxy') or resolve_rail_proxy(effective_spec.rail_id, spec=effective_spec) or '').strip()
     if not resolved_proxy:
         return {'success': False, 'error': f'proxy is required for {effective_spec.rail_id} extraction ({effective_spec.proxy_env_var or "PAYRAIL_PROXY"})'}
-    token = resolve_upi_access_token(raw_session, resolved_proxy, region=effective_spec.country)
+    token = resolve_upi_access_token(raw_session, resolved_proxy, region=effective_spec.country, spec=effective_spec)
     if not token:
         return {'success': False, 'error': 'Please paste a valid accessToken or session JSON'}
     email = _jwt_email(token)
@@ -2372,16 +2684,16 @@ def start_rail_extract(
     promo_override = str(opts.get('promotion_proxy') or '').strip()
     promo_state = ''
     if promo_campaign and promo_region:
-        promo_state = _fetch_promo_coupon_state(token, promo_override or resolved_proxy, coupon=promo_campaign, promo_region=promo_region)
+        promo_state = _fetch_promo_coupon_state(token, resolved_proxy, coupon=promo_campaign, promo_region=promo_region, spec=effective_spec, override_proxy=promo_override)
         try:
-            _assert_upi_promo_eligible(token, promo_override or resolved_proxy, state=promo_state, rail_id=effective_spec.rail_id)
+            _assert_upi_promo_eligible(token, resolved_proxy, state=promo_state, rail_id=effective_spec.rail_id, coupon=promo_campaign, promo_region=promo_region, spec=effective_spec, override_proxy=promo_override)
         except Exception as exc:
             fail_id = uuid.uuid4().hex
             insert_upi_link_record(job_id=fail_id, rail_id=effective_spec.rail_id, user_id=user_id, email=email, promo_state=promo_state, currency=effective_spec.currency, status='failed', result_message=str(exc), result_message_raw=str(exc), fail_stage='precheck')
             return {'success': False, 'error': str(exc)}
     job_id = uuid.uuid4().hex
     now = time.time()
-    promo_proxy_masked = _mask_proxy_summary(promo_override or resolve_upi_promotion_proxy(resolved_proxy, promotion_region=promo_region)) if promo_region else ''
+    promo_proxy_masked = _mask_proxy_summary(resolve_upi_promotion_proxy(resolved_proxy, promotion_region=promo_region, override_proxy=promo_override, spec=effective_spec)) if promo_region else ''
     insert_upi_link_record(
         job_id=job_id,
         rail_id=effective_spec.rail_id,
@@ -2427,13 +2739,24 @@ def get_upi_link_status(job_id: str, *, user_id: str='') -> dict[str, Any]:
         return {'success': False, 'error': 'Job not found or expired'}
     status = str(job.get('status') or 'processing')
     from .portal_tools_service import sanitize_upi_extract_message
-    payload: dict[str, Any] = {'success': True, 'job_id': jid, 'rail_id': str(job.get('rail_id') or 'upi'), 'status': status, 'error': sanitize_upi_extract_message(job.get('error'))}
+    rail_id = str(job.get('rail_id') or '').strip()
+    payload: dict[str, Any] = {'success': True, 'job_id': jid, 'rail_id': rail_id, 'status': status, 'error': sanitize_upi_extract_message(job.get('error'))}
     if status == 'processing':
         payload.update(get_upi_queue_snapshot(jid))
     output = job.get('output')
     if isinstance(output, dict):
+        eff_rail = str(output.get('rail_id') or rail_id).strip()
+        default_currency = ''
+        if eff_rail:
+            try:
+                from .rail_specs import SPECS
+            except ImportError:
+                from rail_specs import SPECS
+            sp = SPECS.get(eff_rail.lower())
+            if sp is not None:
+                default_currency = sp.currency
         payload['long_url'] = output.get('long_url') or ''
-        payload['currency'] = output.get('currency') or 'INR'
-        payload['rail_id'] = str(output.get('rail_id') or payload['rail_id'])
+        payload['currency'] = output.get('currency') or default_currency
+        payload['rail_id'] = eff_rail
         payload['steps'] = output.get('steps') if isinstance(output.get('steps'), list) else []
     return payload
