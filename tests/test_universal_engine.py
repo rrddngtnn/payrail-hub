@@ -481,6 +481,40 @@ def test_gopay_midtrans_redirect_chain_and_action_extraction():
     assert resolved2 == midtrans_url, f"expected midtrans meta-refresh URL, got {resolved2!r}"
 
 
+def test_gopay_modern_runtime_helpers_and_id_provinces():
+    from api_python.gopay_runtime import apply_runtime_fingerprint, extract_attestation, extract_gopay_redirect
+    from api_python.identity import generate_billing_identity
+    from api_python.upi_link_service import _stripe_confirm_return_url, _stripe_poll_form
+
+    ident = generate_billing_identity("ID", seed="gopay-test")
+    assert ident.state in ("DKI Jakarta", "Jawa Barat", "Jawa Timur", "DI Yogyakarta", "Sumatera Utara", "Jawa Tengah")
+    assert len(ident.postal) == 5
+
+    ret = _stripe_confirm_return_url("cs_live_123", "openai_ie", "https://checkout.stripe.com/c/pay/cs_live_123", rail_id="gopay")
+    assert ret.startswith("https://pay.openai.com/c/pay/cs_live_123")
+    assert "success_return_url=" in ret
+
+    poll = _stripe_poll_form("pk_live_x", elements_session_id="elements_session_abc", stripe_js_id="js_123", locale="id")
+    assert poll["elements_session_client[session_id]"] == "elements_session_abc"
+    assert poll["elements_session_client[stripe_js_id]"] == "js_123"
+    assert poll["elements_session_client[locale]"] == "id"
+
+    assert extract_attestation('<html>"webDeploymentAttestation":"abc123.sig456"</html>') == "abc123.sig456"
+    assert extract_gopay_redirect({"redirect": "https://app.midtrans.com/snap/v4/redirection/43046030-b1b4-4c94-98e6-213ce776b082"}).startswith("https://app.midtrans.com/snap/v4/redirection/")
+
+    os.environ["PAYRAIL_STRIPE_JS_CHECKSUM"] = "chk_1"
+    os.environ["PAYRAIL_STRIPE_RV_TIMESTAMP"] = "rv_1"
+    try:
+        form = {}
+        apply_runtime_fingerprint(form)
+        assert form["js_checksum"] == "chk_1"
+        assert form["rv_timestamp"] == "rv_1"
+        assert form["version"]
+    finally:
+        os.environ.pop("PAYRAIL_STRIPE_JS_CHECKSUM", None)
+        os.environ.pop("PAYRAIL_STRIPE_RV_TIMESTAMP", None)
+
+
 if __name__ == "__main__":
     failures = 0
     for name, fn in sorted(globals().items()):

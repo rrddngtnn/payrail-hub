@@ -281,3 +281,43 @@ def get_sentinel_token_via_quickjs(
     except Exception as e:
         log(f"Sentinel QuickJS exception: {e}")
         return None
+
+
+def get_sentinel_so_token_via_quickjs(
+    session: Any,
+    device_id: str,
+    *,
+    flow: str = "checkout_session_approval",
+    timeout_ms: int = 30000,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[str]:
+    """Generate OpenAI-Sentinel-SO-Token via the SDK's `observer` action."""
+    log = log or (lambda m: logger.info(m))
+    quickjs_script = _quickjs_script_path()
+    if not quickjs_script.exists():
+        return None
+
+    did = str(device_id or uuid.uuid4())
+    try:
+        sdk_file = _ensure_sdk_file(session, timeout_ms)
+        out = _run_quickjs_action(
+            action="observer",
+            sdk_file=sdk_file,
+            quickjs_script=quickjs_script,
+            payload={"device_id": did, "flow": flow},
+            timeout_ms=timeout_ms,
+        )
+        raw_so = out.get("so_token")
+        if not raw_so:
+            return None
+        if isinstance(raw_so, dict):
+            return json.dumps(raw_so, separators=(",", ":"), ensure_ascii=False)
+        text = str(raw_so).strip()
+        if not text:
+            return None
+        if text.startswith("{"):
+            return text
+        return json.dumps({"so": text}, separators=(",", ":"), ensure_ascii=False)
+    except Exception as e:
+        log(f"Sentinel SO QuickJS exception: {e}")
+        return None

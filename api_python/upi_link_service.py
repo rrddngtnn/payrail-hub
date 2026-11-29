@@ -863,18 +863,27 @@ def _sentinel_checkout_headers(client: UpiHttpClient) -> dict[str, str]:
 
 def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> dict[str, str]:
     out = dict(headers)
+    out['x-oai-is-client-observation'] = 'true'
     try:
         build_sentinel_token = _import_build_sentinel_token()
         if build_sentinel_token is None:
             out['_upi_sentinel_error'] = 'optional chatgpt_rt_oauth module not installed'
             return out
-        for flow in ('chatgpt_checkout', 'checkout_session_approval', 'authorize_continue', 'checkout_pay', 'checkout_approve'):
+        for flow in ('checkout_session_approval', 'chatgpt_checkout', 'authorize_continue', 'checkout_pay', 'checkout_approve'):
             token = build_sentinel_token(client.session, client.device_id, flow=flow, user_agent=client.ua, sec_ch_ua=client.sec_ch_ua, impersonate=client.impersonate, sec_ch_ua_platform=client.sec_ch_ua_platform, accept_language=client.accept_language, locale=client.locale)
             if token:
                 out['OpenAI-Sentinel-Token'] = token
                 out['OAI-Telemetry'] = '[1,null]'
                 out['_upi_sentinel_flow'] = flow
                 break
+        if out.get('OpenAI-Sentinel-Token') and not out.get('OpenAI-Sentinel-SO-Token'):
+            try:
+                from sentinel_quickjs import get_sentinel_so_token_via_quickjs
+                so_tok = get_sentinel_so_token_via_quickjs(client.session, client.device_id, flow=out.get('_upi_sentinel_flow') or 'checkout_session_approval')
+                if so_tok:
+                    out['OpenAI-Sentinel-SO-Token'] = so_tok
+            except Exception:
+                pass
     except Exception as exc:
         out['_upi_sentinel_error'] = str(exc)[:240]
     return out
@@ -1069,8 +1078,10 @@ def _confirm_requires_approval(payload: dict) -> bool:
 def _chatgpt_success_return_url(cs_id: str, processor_entity: str) -> str:
     return f'https://chatgpt.com/checkout/success?processor_entity={processor_entity}&checkout_session_id={cs_id}'
 
-def _stripe_confirm_return_url(cs_id: str, processor_entity: str, stripe_hosted_url: str) -> str:
+def _stripe_confirm_return_url(cs_id: str, processor_entity: str, stripe_hosted_url: str, *, rail_id: str='') -> str:
     hosted = stripe_hosted_url.strip() or f'https://checkout.stripe.com/c/pay/{cs_id}'
+    if rail_id == 'gopay' and hosted.startswith('https://checkout.stripe.com'):
+        hosted = 'https://pay.openai.com' + hosted[len('https://checkout.stripe.com'):]
     parsed = urlparse(hosted)
     if parsed.hostname not in ('pay.openai.com', 'checkout.stripe.com'):
         return hosted
@@ -1080,8 +1091,8 @@ def _stripe_confirm_return_url(cs_id: str, processor_entity: str, stripe_hosted_
     new_query = urlencode(query)
     return parsed._replace(query=new_query).geturl()
 
-def _stripe_poll_form(stripe_pk: str) -> dict[str, str]:
-    return {'elements_session_client[client_betas][0]': 'custom_checkout_server_updates_1', 'elements_session_client[client_betas][1]': 'custom_checkout_manual_approval_1', 'elements_session_client[elements_init_source]': 'custom_checkout', 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[session_id]': f'elements_session_{uuid.uuid4().hex[:11]}', 'elements_session_client[stripe_js_id]': str(uuid.uuid4()), 'elements_session_client[locale]': 'en', 'elements_session_client[is_aggregation_expected]': 'false', 'elements_options_client[saved_payment_method][enable_save]': 'never', 'elements_options_client[saved_payment_method][enable_redisplay]': 'never', 'key': stripe_pk, '_stripe_version': STRIPE_VERSION}
+def _stripe_poll_form(stripe_pk: str, *, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> dict[str, str]:
+    return {'elements_session_client[client_betas][0]': 'custom_checkout_server_updates_1', 'elements_session_client[client_betas][1]': 'custom_checkout_manual_approval_1', 'elements_session_client[elements_init_source]': 'custom_checkout', 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[session_id]': elements_session_id or f'elements_session_{uuid.uuid4().hex[:11]}', 'elements_session_client[stripe_js_id]': stripe_js_id or str(uuid.uuid4()), 'elements_session_client[locale]': locale or 'en', 'elements_session_client[is_aggregation_expected]': 'false', 'elements_options_client[saved_payment_method][enable_save]': 'never', 'elements_options_client[saved_payment_method][enable_redisplay]': 'never', 'key': stripe_pk, '_stripe_version': STRIPE_VERSION}
 
 def _stripe_init_form(stripe_pk: str, spec: Any=None) -> dict[str, str]:
     form = _stripe_poll_form(stripe_pk)
@@ -1276,11 +1287,21 @@ def _run_upi_attempt(client: UpiHttpClient, token: str, step: Any, steps: list[d
         return data
     init = stripe_init(client, checkout_proxy)
     _ensure_payment_method_offered(init, spec, f'{spec.country} bootstrap')
-    step('stripe init', 'ok', f"amount={_expected_amount(init)}; methods={','.join(_payment_method_types(init))}")
+    bootstrap_amount = _expected_amount(init)
+    step('stripe init', 'ok', f"amount={bootstrap_amount}; methods={','.join(_payment_method_types(init))}")
     _human_pause('med')
     promo_region = spec.resolve_promotion_region()
     promo_campaign = spec.resolve_promo_campaign()
-    if promo_region and promo_campaign:
+    # Live finding (Aug 2026): if initial /checkout already attached promo_campaign and
+    # init amount is already 0 within the same region, re-calling checkout/update can
+    # reset Stripe's snapshot back to full price. Only call checkout/update for cross-region
+    # handoffs or when amount is not yet zero.
+    needs_promo_update = bool(promo_region and promo_campaign) and (
+        promo_region.upper() != spec.country.upper()
+        or 'promo_campaign' not in checkout_body
+        or bootstrap_amount != 0
+    )
+    if needs_promo_update:
         vn_client = _spawn_region_client(india_base, promo_region, promotion=True)
         promotion_proxy = vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region)
         promo_headers = _chatgpt_headers(vn_client, token, promotion=True)
@@ -1332,7 +1353,14 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     step(f'{spec.rail_id} ChatGPT taxes', 'ok', f'country={spec.country}')
     _human_pause('short')
     tax_form = {'eid': 'NA', 'tax_region[country]': spec.country, 'tax_region[postal_code]': billing.postal, 'tax_region[line1]': billing.line1, 'tax_region[city]': billing.city, 'tax_region[state]': billing.state, 'key': stripe_pk}
-    client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}', headers=_stripe_headers(client), form=tax_form, proxy=provider_proxy)
+    _tr_st, _tr_text, _ = client.request('POST', f'https://api.stripe.com/v1/payment_pages/{cs_id}', headers=_stripe_headers(client), form=tax_form, proxy=provider_proxy)
+    tax_region_config_id = ''
+    try:
+        _tr_json = json.loads(_tr_text or '{}') if _tr_st == 200 else {}
+        if isinstance(_tr_json, dict):
+            tax_region_config_id = _first_string(_tr_json, ['config_id'])
+    except Exception:
+        tax_region_config_id = ''
     # checkout/snapshot — billing snapshot; skipping causes approve→poll `checkout_not_active_session`
     try:
         snap_payload = {'snapshot': {'billing_address': {'name': billing.name, 'address': {'line1': billing.line1, 'line2': '', 'city': billing.city, 'country': spec.country, 'postal_code': billing.postal, 'state': billing.state}}}}
@@ -1349,6 +1377,39 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     if amount_max is not None and amount > amount_max:
         raise RuntimeError(f'{spec.rail_id} promo not eligible: amount policy failed after tax sync: amount={amount}')
     step(f'{spec.rail_id} tax Stripe init', 'ok', f'amount={amount}')
+
+    # Stripe Elements Session — captures real elements_session_id + config_id before confirm
+    stripe_js_id = str(uuid.uuid4())
+    elements_session_id = f'elements_session_{uuid.uuid4().hex[:11]}'
+    elements_config_id = tax_region_config_id or _first_string(init, ['config_id'])
+    try:
+        es_qs = urlencode({
+            'type': 'deferred_intent',
+            'deferred_intent[mode]': 'subscription',
+            'deferred_intent[amount]': str(amount),
+            'deferred_intent[currency]': spec.currency.lower(),
+            'deferred_intent[setup_future_usage]': 'off_session',
+            'deferred_intent[payment_method_types][0]': 'card',
+            'deferred_intent[payment_method_types][1]': spec.payment_method_type,
+            'checkout_session_id': cs_id,
+            'stripe_js_id': stripe_js_id,
+            'key': stripe_pk,
+            '_stripe_version': STRIPE_VERSION,
+            'elements_init_source': 'stripe.elements',
+            'referrer_host': 'chatgpt.com',
+            'locale': (spec.browser_locale or 'en').split('-')[0],
+            'browser_timezone': spec.timezone,
+        })
+        es_st, es_text, _ = client.request('GET', f'https://api.stripe.com/v1/elements/sessions?{es_qs}', headers=_stripe_headers(client), proxy=provider_proxy)
+        if es_st == 200:
+            es_data = json.loads(es_text or '{}')
+            if isinstance(es_data, dict):
+                elements_session_id = _first_string(es_data, ['session_id']) or elements_session_id
+                elements_config_id = _first_string(es_data, ['config_id']) or elements_config_id
+                step('elements session', 'ok', f'sid={elements_session_id[:18]}; cfg={elements_config_id[:12]}')
+    except Exception:
+        pass
+
     _human_pause('med')
     pm_form = {'billing_details[name]': billing.name, 'billing_details[email]': email, 'billing_details[address][country]': spec.country, 'billing_details[address][line1]': billing.line1, 'billing_details[address][city]': billing.city, 'billing_details[address][state]': billing.state, 'billing_details[address][postal_code]': billing.postal, 'type': spec.payment_method_type, 'client_attribution_metadata[checkout_session_id]': cs_id, 'key': stripe_pk}
     st, text, _ = client.request('POST', 'https://api.stripe.com/v1/payment_methods', headers=_stripe_headers(client), form=pm_form, proxy=provider_proxy)
@@ -1359,7 +1420,8 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
     step('payment method', 'ok', pm_id)
     _human_pause('long')
     sid = uuid.uuid4().hex
-    confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', '')), '_stripe_version': STRIPE_VERSION, 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'version': STRIPE_RUNTIME_VERSION, 'init_checksum': _first_string(init, ['init_checksum']), 'client_attribution_metadata[client_session_id]': str(uuid.uuid4()), 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': _first_string(init, ['config_id']), 'link_brand': 'link'}
+    checkout_config_id = tax_region_config_id or _first_string(init, ['config_id'])
+    confirm_form = {'eid': 'NA', 'payment_method': pm_id, 'expected_amount': str(amount), 'expected_payment_method_type': spec.payment_method_type, 'return_url': _stripe_confirm_return_url(cs_id, processor_entity, init.get('_stripe_hosted_url', ''), rail_id=spec.rail_id), '_stripe_version': STRIPE_VERSION, 'guid': sid, 'muid': sid, 'sid': sid, 'key': stripe_pk, 'version': STRIPE_RUNTIME_VERSION, 'init_checksum': _first_string(init, ['init_checksum']), 'elements_session_client[session_id]': elements_session_id, 'elements_session_client[stripe_js_id]': stripe_js_id, 'elements_session_client[locale]': (spec.browser_locale or 'en').split('-')[0], 'elements_session_client[referrer_host]': 'chatgpt.com', 'elements_session_client[is_aggregation_expected]': 'false', 'client_attribution_metadata[client_session_id]': stripe_js_id, 'client_attribution_metadata[checkout_session_id]': cs_id, 'client_attribution_metadata[elements_session_id]': elements_session_id, 'client_attribution_metadata[elements_session_config_id]': elements_config_id, 'client_attribution_metadata[merchant_integration_source]': 'checkout', 'client_attribution_metadata[merchant_integration_version]': 'custom_checkout', 'client_attribution_metadata[payment_method_selection_flow]': 'automatic', 'client_attribution_metadata[checkout_config_id]': checkout_config_id, 'link_brand': 'link'}
     try:
         from .gopay_runtime import apply_runtime_fingerprint
         apply_runtime_fingerprint(confirm_form)
@@ -1382,8 +1444,9 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
 
         pool_hit, pool_detail = _approve_pool(headers, approve_body, approve_proxy, spec, step)
         last_approve_detail = pool_detail
+        poll_ctx = {'elements_session_id': elements_session_id, 'stripe_js_id': stripe_js_id, 'locale': (spec.browser_locale or 'en').split('-')[0]}
         if pool_hit:
-            polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec)
+            polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec, **poll_ctx)
             if polled:
                 stripe_redirect = polled
                 approved = True
@@ -1410,7 +1473,7 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
                 last_approve_detail = f"result={result or 'empty'}; body={text[:240]}"
                 if result == 'approved':
                     step('approve', 'ok', f'attempt {i}/{MAX_APPROVE_ATTEMPTS}')
-                    polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec)
+                    polled = _poll_upi_redirect_after_approve(client, cs_id, stripe_pk, steps, provider_proxy, step, spec=spec, **poll_ctx)
                     if polled:
                         stripe_redirect = polled
                         approved = True
@@ -1419,7 +1482,7 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
                 step('approve response', 'warn' if result == 'blocked' else 'info', last_approve_detail)
                 if result == 'blocked':
                     raise RuntimeError('chatgpt approve blocked by risk control: result=blocked')
-                quick_url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=2, sleep_sec=0.8, quiet=True, spec=spec)
+                quick_url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=2, sleep_sec=0.8, quiet=True, spec=spec, **poll_ctx)
                 if quick_url:
                     stripe_redirect = quick_url
                     approved = True
@@ -1429,7 +1492,7 @@ def _run_upi_india_phase(client: UpiHttpClient, *, token: str, step: Any, steps:
             if not approved:
                 raise RuntimeError(f'chatgpt approve failed after retries: {last_approve_detail}')
     if not stripe_redirect:
-        stripe_redirect = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, spec=spec)
+        stripe_redirect = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=(spec.browser_locale or 'en').split('-')[0])
     long_url = _resolve_external_redirect(client, stripe_redirect, provider_proxy, spec=spec) or stripe_redirect
     step('provider redirect', 'ok', long_url)
     return {'success': True, 'ok': True, 'long_url': long_url, 'cs_id': cs_id, 'billing_country': spec.country, 'currency': spec.currency, 'payment_method_id': pm_id, 'amount': amount, 'rail_id': spec.rail_id}
@@ -1446,15 +1509,15 @@ def _is_rebuild_retryable(exc: Exception) -> bool:
         return True
     return any((code in detail for code in ('502', '503', '504')))
 
-def _poll_upi_redirect_after_approve(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, step: Any, spec: Any=None) -> str:
-    url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=APPROVED_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.0, spec=spec)
+def _poll_upi_redirect_after_approve(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, step: Any, spec: Any=None, *, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> str:
+    url = _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=APPROVED_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.0, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
     if url:
         return url
     step('stripe redirect wait', 'info', f'phase1={APPROVED_REDIRECT_POLL_ATTEMPTS} done; polling up to {MAX_REDIRECT_POLL_ATTEMPTS} more on same cs')
-    return _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=MAX_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.2, spec=spec)
+    return _poll_stripe_redirect(client, cs_id, stripe_pk, steps, provider_proxy, max_attempts=MAX_REDIRECT_POLL_ATTEMPTS, sleep_sec=1.2, spec=spec, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
 
-def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, *, max_attempts: int | None=None, sleep_sec: float=1.2, quiet: bool=False, spec: Any=None) -> str:
-    form = _stripe_poll_form(stripe_pk)
+def _poll_stripe_redirect(client: UpiHttpClient, cs_id: str, stripe_pk: str, steps: list[dict[str, str]], provider_proxy: str, *, max_attempts: int | None=None, sleep_sec: float=1.2, quiet: bool=False, spec: Any=None, elements_session_id: str='', stripe_js_id: str='', locale: str='en') -> str:
+    form = _stripe_poll_form(stripe_pk, elements_session_id=elements_session_id, stripe_js_id=stripe_js_id, locale=locale)
     last_summary = ''
     attempts = int(max_attempts or MAX_REDIRECT_POLL_ATTEMPTS)
     for attempt in range(1, attempts + 1):
