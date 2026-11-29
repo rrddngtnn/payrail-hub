@@ -9,6 +9,7 @@ import base64
 import json
 import os
 import re
+import time
 import urllib.request
 from typing import Any
 
@@ -24,8 +25,14 @@ _DEFAULT_STRIPE_VERSION = (
 )
 _DEFAULT_STRIPE_RUNTIME_VERSION = "01fea00c60"
 _STRIPE_JS_URL = "https://js.stripe.com/v3/"
+_STRIPE_JS_BASIL_URL = "https://js.stripe.com/basil/stripe.js"
+_STRIPE_JS_URLS = (_STRIPE_JS_URL, _STRIPE_JS_BASIL_URL)
 _STRIPE_RUNTIME_VERSION_RE = re.compile(r'STRIPE_JS_BUILD_SALT\s+[0-9a-f]+\*/"([0-9a-f]{8,16})"')
+_STRIPE_RUNTIME_VERSION_FALLBACK_RE = re.compile(r"STRIPE_JS_BUILD_SALT\s+([0-9a-z]{6,})")
+_STRIPE_RUNTIME_VERSION_RES = (_STRIPE_RUNTIME_VERSION_RE, _STRIPE_RUNTIME_VERSION_FALLBACK_RE)
+_STRIPE_RUNTIME_CACHE_TTL_SEC = 6 * 3600
 _CACHED_STRIPE_RUNTIME_VERSION: str | None = None
+_CACHED_STRIPE_RUNTIME_VERSION_AT: float = 0.0
 
 
 def extract_attestation(html: str) -> str:
@@ -86,33 +93,42 @@ def discover_stripe_runtime_version(
     """Discover the current Stripe.js runtime build hash with per-process cache.
 
     Precedence: PAYRAIL_STRIPE_RUNTIME_VERSION_<RAIL> > PAYRAIL_STRIPE_RUNTIME_VERSION
-    > cached discovered value > fetched from https://js.stripe.com/v3/ > default fallback.
+    > cached discovered value > fetched from https://js.stripe.com/v3/ or
+    https://js.stripe.com/basil/stripe.js > default fallback.
     Offline-safe: network/parse failures return the default without raising.
     """
-    global _CACHED_STRIPE_RUNTIME_VERSION
+    global _CACHED_STRIPE_RUNTIME_VERSION, _CACHED_STRIPE_RUNTIME_VERSION_AT
     env_ver = _env_with_rail("PAYRAIL_STRIPE_RUNTIME_VERSION", rail_id)
     if env_ver:
         return env_ver
-    if _CACHED_STRIPE_RUNTIME_VERSION and not force_refresh:
+    cache_fresh = (
+        _CACHED_STRIPE_RUNTIME_VERSION_AT == 0.0
+        or (time.monotonic() - _CACHED_STRIPE_RUNTIME_VERSION_AT) < _STRIPE_RUNTIME_CACHE_TTL_SEC
+    )
+    if _CACHED_STRIPE_RUNTIME_VERSION and not force_refresh and cache_fresh:
         return _CACHED_STRIPE_RUNTIME_VERSION
-    try:
-        req = urllib.request.Request(
-            _STRIPE_JS_URL,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "*/*",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(2 * 1024 * 1024)
-        text = raw.decode("utf-8", errors="ignore")
-        match = _STRIPE_RUNTIME_VERSION_RE.search(text)
-        if match:
-            _CACHED_STRIPE_RUNTIME_VERSION = match.group(1)
-            return _CACHED_STRIPE_RUNTIME_VERSION
-    except Exception:
-        pass
+    for url in _STRIPE_JS_URLS:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "*/*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(2 * 1024 * 1024)
+            text = raw.decode("utf-8", errors="ignore")
+            for pattern in _STRIPE_RUNTIME_VERSION_RES:
+                match = pattern.search(text)
+                if match:
+                    _CACHED_STRIPE_RUNTIME_VERSION = match.group(1)
+                    _CACHED_STRIPE_RUNTIME_VERSION_AT = time.monotonic()
+                    return _CACHED_STRIPE_RUNTIME_VERSION
+        except Exception:
+            continue
     _CACHED_STRIPE_RUNTIME_VERSION = _DEFAULT_STRIPE_RUNTIME_VERSION
+    _CACHED_STRIPE_RUNTIME_VERSION_AT = time.monotonic()
     return _CACHED_STRIPE_RUNTIME_VERSION
 
 

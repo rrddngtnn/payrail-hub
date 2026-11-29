@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 ACCOUNTS_CHECK_URL = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
 COUPON_CHECK_URL = "https://chatgpt.com/backend-api/promo_campaign/check_coupon"
+PROMO_ELIGIBILITY_URL_TEMPLATE = "https://chatgpt.com/backend-api/promotions/eligibility/{code}?type=promo"
 DEFAULT_COUPON = "plus-1-month-free"
 DEFAULT_PRECHECK_TIMEOUT = 12.0
 
@@ -338,8 +339,9 @@ def _make_result(
     email: str = "",
     account_id: str = "",
     needs_proxy: bool = False,
+    eligibility_source: str = "",
 ) -> dict[str, Any]:
-    return {
+    result: dict[str, Any] = {
         "ok": bool(ok),
         "token_ok": bool(token_ok),
         "plan_type": str(plan_type or ""),
@@ -351,6 +353,116 @@ def _make_result(
         "account_id": str(account_id or ""),
         "needs_proxy": bool(needs_proxy),
     }
+    if eligibility_source:
+        result["eligibility_source"] = str(eligibility_source)
+    return result
+
+
+def _check_promo_eligibility_fallback(
+    coupon_slug: str,
+    *,
+    headers: dict[str, str],
+    proxy: str,
+    timeout: float,
+    plan_type: str,
+    email: str,
+    account_id: str,
+) -> dict[str, Any] | None:
+    """Fallback coupon capability check via ``/backend-api/promotions/eligibility/{code}?type=promo``."""
+    promo_url = PROMO_ELIGIBILITY_URL_TEMPLATE.format(code=quote(coupon_slug, safe=""))
+    try:
+        e_status, e_text = _http_get(promo_url, headers=headers, proxy=proxy, timeout=timeout)
+    except Exception:
+        return None
+
+    if e_status == 401:
+        return _make_result(
+            ok=False,
+            token_ok=False,
+            plan_type=plan_type,
+            already_paid=False,
+            coupon_state="",
+            eligible=False,
+            reason="token-401",
+            email=email,
+            account_id=account_id,
+            needs_proxy=False,
+            eligibility_source="promotions_eligibility",
+        )
+
+    if e_status != 200:
+        return None
+
+    try:
+        elig_data = json.loads(e_text or "{}")
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(elig_data, dict):
+        return None
+
+    raw_state = str(elig_data.get("state") or "").strip().lower()
+    ineligible_reason = str(
+        elig_data.get("ineligible_reason") or elig_data.get("reason") or ""
+    ).strip().lower()
+    redemption = elig_data.get("redemption") if isinstance(elig_data.get("redemption"), dict) else {}
+    is_eligible = elig_data.get("is_eligible")
+    if is_eligible is None and isinstance(elig_data.get("eligible"), bool):
+        is_eligible = elig_data.get("eligible")
+
+    if (
+        raw_state == "already_redeemed"
+        or redemption.get("redeemed_by_user")
+        or redemption.get("redeemed_by_workspace")
+        or redemption.get("redeemed")
+        or "already_redeemed" in ineligible_reason
+        or "redeemed" in ineligible_reason
+    ):
+        return _make_result(
+            ok=True,
+            token_ok=True,
+            plan_type=plan_type,
+            already_paid=False,
+            coupon_state="already_redeemed",
+            eligible=False,
+            reason="already-redeemed",
+            email=email,
+            account_id=account_id,
+            needs_proxy=False,
+            eligibility_source="promotions_eligibility",
+        )
+
+    if is_eligible is True or raw_state == "eligible":
+        return _make_result(
+            ok=True,
+            token_ok=True,
+            plan_type=plan_type,
+            already_paid=False,
+            coupon_state="eligible",
+            eligible=True,
+            reason="ok",
+            email=email,
+            account_id=account_id,
+            needs_proxy=False,
+            eligibility_source="promotions_eligibility",
+        )
+
+    if is_eligible is False or raw_state in ("not_eligible", "ineligible") or bool(ineligible_reason):
+        return _make_result(
+            ok=True,
+            token_ok=True,
+            plan_type=plan_type,
+            already_paid=False,
+            coupon_state="not_eligible",
+            eligible=False,
+            reason="not-eligible",
+            email=email,
+            account_id=account_id,
+            needs_proxy=False,
+            eligibility_source="promotions_eligibility",
+        )
+
+    return None
 
 
 def precheck_account_sync(
@@ -479,10 +591,11 @@ def precheck_account_sync(
         )
 
     coupon_url = f"{COUPON_CHECK_URL}?coupon={quote(coupon_slug, safe='')}&is_coupon_from_query_param=true"
+    primary_result: dict[str, Any] | None = None
     try:
         c_status, c_text = _http_get(coupon_url, headers=headers, proxy=proxy_url, timeout=timeout)
     except Exception:
-        return _make_result(
+        primary_result = _make_result(
             ok=False,
             token_ok=True,
             plan_type=plan_type,
@@ -494,8 +607,9 @@ def precheck_account_sync(
             account_id=account_id,
             needs_proxy=True,
         )
+        c_status, c_text = 0, ""
 
-    if c_status == 401:
+    if primary_result is None and c_status == 401:
         return _make_result(
             ok=False,
             token_ok=False,
@@ -509,8 +623,8 @@ def precheck_account_sync(
             needs_proxy=False,
         )
 
-    if c_status != 200:
-        return _make_result(
+    if primary_result is None and c_status != 200:
+        primary_result = _make_result(
             ok=False,
             token_ok=True,
             plan_type=plan_type,
@@ -523,69 +637,26 @@ def precheck_account_sync(
             needs_proxy=c_status in (403, 429) or c_status >= 500,
         )
 
-    try:
-        coupon_data = json.loads(c_text or "{}")
-    except json.JSONDecodeError:
-        return _make_result(
-            ok=False,
-            token_ok=True,
-            plan_type=plan_type,
-            already_paid=False,
-            coupon_state="offline",
-            eligible=False,
-            reason="coupon-check-failed",
-            email=email,
-            account_id=account_id,
-            needs_proxy=True,
-        )
+    coupon_data: Any = None
+    if primary_result is None:
+        try:
+            coupon_data = json.loads(c_text or "{}")
+        except json.JSONDecodeError:
+            primary_result = _make_result(
+                ok=False,
+                token_ok=True,
+                plan_type=plan_type,
+                already_paid=False,
+                coupon_state="offline",
+                eligible=False,
+                reason="coupon-check-failed",
+                email=email,
+                account_id=account_id,
+                needs_proxy=True,
+            )
 
-    if not isinstance(coupon_data, dict):
-        return _make_result(
-            ok=False,
-            token_ok=True,
-            plan_type=plan_type,
-            already_paid=False,
-            coupon_state="offline",
-            eligible=False,
-            reason="coupon-check-failed",
-            email=email,
-            account_id=account_id,
-            needs_proxy=False,
-        )
-
-    raw_state = str(coupon_data.get("state") or "").strip().lower()
-    redemption = coupon_data.get("redemption") if isinstance(coupon_data.get("redemption"), dict) else {}
-
-    if raw_state == "already_redeemed" or redemption.get("redeemed_by_user") or redemption.get("redeemed"):
-        return _make_result(
-            ok=True,
-            token_ok=True,
-            plan_type=plan_type,
-            already_paid=False,
-            coupon_state="already_redeemed",
-            eligible=False,
-            reason="already-redeemed",
-            email=email,
-            account_id=account_id,
-            needs_proxy=False,
-        )
-
-    if raw_state == "eligible":
-        return _make_result(
-            ok=True,
-            token_ok=True,
-            plan_type=plan_type,
-            already_paid=False,
-            coupon_state="eligible",
-            eligible=True,
-            reason="ok",
-            email=email,
-            account_id=account_id,
-            needs_proxy=False,
-        )
-
-    if raw_state == "offline":
-        return _make_result(
+    if primary_result is None and not isinstance(coupon_data, dict):
+        primary_result = _make_result(
             ok=False,
             token_ok=True,
             plan_type=plan_type,
@@ -598,19 +669,96 @@ def precheck_account_sync(
             needs_proxy=False,
         )
 
-    normalized_state = "not_eligible" if raw_state in ("not_eligible", "ineligible") else (raw_state or "not_eligible")
-    return _make_result(
-        ok=True,
-        token_ok=True,
+    if primary_result is None:
+        raw_state = str(coupon_data.get("state") or "").strip().lower()
+        redemption = coupon_data.get("redemption") if isinstance(coupon_data.get("redemption"), dict) else {}
+
+        if (
+            raw_state == "already_redeemed"
+            or redemption.get("redeemed_by_user")
+            or redemption.get("redeemed_by_workspace")
+            or redemption.get("redeemed")
+        ):
+            return _make_result(
+                ok=True,
+                token_ok=True,
+                plan_type=plan_type,
+                already_paid=False,
+                coupon_state="already_redeemed",
+                eligible=False,
+                reason="already-redeemed",
+                email=email,
+                account_id=account_id,
+                needs_proxy=False,
+            )
+
+        if raw_state == "eligible":
+            return _make_result(
+                ok=True,
+                token_ok=True,
+                plan_type=plan_type,
+                already_paid=False,
+                coupon_state="eligible",
+                eligible=True,
+                reason="ok",
+                email=email,
+                account_id=account_id,
+                needs_proxy=False,
+            )
+
+        if raw_state in ("not_eligible", "ineligible"):
+            return _make_result(
+                ok=True,
+                token_ok=True,
+                plan_type=plan_type,
+                already_paid=False,
+                coupon_state="not_eligible",
+                eligible=False,
+                reason="not-eligible",
+                email=email,
+                account_id=account_id,
+                needs_proxy=False,
+            )
+
+        if raw_state == "offline":
+            primary_result = _make_result(
+                ok=False,
+                token_ok=True,
+                plan_type=plan_type,
+                already_paid=False,
+                coupon_state="offline",
+                eligible=False,
+                reason="coupon-check-failed",
+                email=email,
+                account_id=account_id,
+                needs_proxy=False,
+            )
+        else:
+            primary_result = _make_result(
+                ok=True,
+                token_ok=True,
+                plan_type=plan_type,
+                already_paid=False,
+                coupon_state=raw_state or "not_eligible",
+                eligible=False,
+                reason="not-eligible",
+                email=email,
+                account_id=account_id,
+                needs_proxy=False,
+            )
+
+    fallback_result = _check_promo_eligibility_fallback(
+        coupon_slug,
+        headers=headers,
+        proxy=proxy_url,
+        timeout=timeout,
         plan_type=plan_type,
-        already_paid=False,
-        coupon_state=normalized_state,
-        eligible=False,
-        reason="not-eligible",
         email=email,
         account_id=account_id,
-        needs_proxy=False,
     )
+    if fallback_result is not None:
+        return fallback_result
+    return primary_result
 
 
 async def precheck_account(
