@@ -1,11 +1,16 @@
 from __future__ import annotations
 import argparse
+import asyncio
 import json
 import os
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(ROOT, 'api_python'))
+try:
+    from api_python.precheck import precheck_account
+except ImportError:
+    from precheck import precheck_account
 from rail_specs import SPECS, build_custom_spec, get_spec
 from upi_link_service import extract_upi_link, resolve_rail_proxy, resolve_upi_access_token
 
@@ -40,6 +45,8 @@ def main() -> int:
     parser.add_argument('--stripe-runtime-version', default='', help='Stripe.js runtime version hash override')
     parser.add_argument('--attestation', default='', help='webDeploymentAttestation header override')
     parser.add_argument('--billing-json', default='', help='JSON string or path to JSON file with billing overrides {name,line1,city,state,postal,country,phone}')
+    parser.add_argument('--precheck', action='store_true', help='Pre-check account token, plan, and coupon eligibility without starting extraction')
+    parser.add_argument('--coupon', default='plus-1-month-free', help='Coupon slug for --precheck (default: plus-1-month-free)')
     parser.add_argument('--verbose', action='store_true', help='Print live extraction steps')
     args = parser.parse_args()
 
@@ -76,6 +83,16 @@ def main() -> int:
         options['billing'] = json.loads(raw_b)
 
     rail_key = args.rail.strip().lower()
+    if args.precheck:
+        raw = open(args.session_file, encoding='utf-8').read()
+        proxy = args.proxy.strip()
+        if not proxy and rail_key != 'custom':
+            spec = get_spec(rail_key).with_overrides(options)
+            proxy = resolve_rail_proxy(spec.rail_id, spec=spec).strip()
+        pre = asyncio.run(precheck_account(raw, proxy=proxy, coupon=args.coupon))
+        print(json.dumps(pre, ensure_ascii=False, separators=(',', ':')))
+        return 0 if (pre.get('ok') and pre.get('eligible')) else 4
+
     if rail_key == 'custom':
         spec = build_custom_spec(
             country=args.country,

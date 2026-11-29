@@ -17,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import config as app_config
 from .db import cleanup_database, get_primary_db, init_database
+from .precheck import DEFAULT_COUPON as PRECHECK_DEFAULT_COUPON, precheck_account_sync
 from .rail_specs import SPECS, build_custom_spec, get_spec
 from .rails import RAILS, bootstrap_default_rails, get_rail
 from .portal_tools_service import sanitize_upi_extract_message
@@ -90,6 +91,12 @@ class ExtractBody(BaseModel):
 
 class ModeBody(BaseModel):
     mode: str
+
+
+class PrecheckBody(BaseModel):
+    access_token: str = Field(min_length=20, max_length=200_000)
+    coupon: str | None = Field(default=PRECHECK_DEFAULT_COUPON, max_length=128)
+    proxy: str | None = Field(default=None, max_length=512)
 
 
 async def _cleanup_loop() -> None:
@@ -285,6 +292,21 @@ def _hourly_usage(user_id: str) -> int:
             (user_id,),
         ).fetchone()
     return int(row["cnt"] if row else 0)
+
+
+@app.post("/api/precheck")
+async def precheck(request: Request, body: PrecheckBody):
+    require_user(request)
+    require_csrf(request)
+    proxy = str(body.proxy or "").strip()
+    coupon = PRECHECK_DEFAULT_COUPON if body.coupon is None else str(body.coupon).strip()
+    result = await asyncio.to_thread(
+        precheck_account_sync,
+        body.access_token.strip(),
+        proxy,
+        coupon=coupon,
+    )
+    return {"success": True, **result}
 
 
 @app.post("/api/extract")

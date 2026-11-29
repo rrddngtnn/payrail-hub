@@ -79,8 +79,22 @@ Copy `.env.example` to `.env` (production: `/opt/payrail/.env`) and fill in:
 | `PAYRAIL_PROMOTION_PROXY` / `UPI_LINK_PROMOTION_PROXY` | Dedicated promo-region exit proxy URL (used by promo handoff rails like UPI) |
 | `PAYRAIL_AMOUNT_MAX_<RAIL>` | Optional Stripe minor-unit amount cap (`none` to disable) |
 | `PAYRAIL_PLAN_NAME` | Target checkout plan slug (default `chatgptplusplan`) |
+| `PAYRAIL_PRECHECK_TIMEOUT` | Account pre-check HTTP timeout in seconds (default `12`) |
 
 Optional proxy-specific file: copy `env_upi_link.txt.example` to `env_upi_link.txt`.
+
+### Account Pre-check (API & CLI)
+
+Validate an account's token, current plan, and promo coupon eligibility before starting an extraction:
+
+- **HTTP API**: `POST /api/precheck` (requires session cookie + `X-CSRF-Token`) with JSON body `{"access_token": "...", "coupon": "plus-1-month-free", "proxy": "..."}` (`coupon` and `proxy` optional). Returns `{ok, token_ok, plan_type, already_paid, coupon_state, eligible, reason, email, account_id, needs_proxy}`.
+- **CLI**:
+
+```bash
+python scripts/run_upi_extract_local.py --session-file session.json --precheck --coupon plus-1-month-free
+```
+
+Prints compact JSON and exits `0` when `ok && eligible`, or `4` when ineligible, already paid, or token invalid (without starting extraction).
 
 ### Billing Identity (optional override)
 
