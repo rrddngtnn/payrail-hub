@@ -102,11 +102,18 @@ def _extract_oai_sc_from_response(resp: Any) -> str:
             except Exception:
                 pass
 
+    seen_in_header = False
     found = ""
     for raw in cookie_headers:
         for match in _OAI_SC_COOKIE_RE.finditer(raw):
-            found = (match.group("val") or "").strip()
-    if found:
+            seen_in_header = True
+            val = (match.group("val") or "").strip()
+            lower_raw = raw.lower()
+            if not val or re.search(r";\s*max-age\s*=\s*-?0+(?:\s*;|\s*$)", lower_raw):
+                found = ""
+            else:
+                found = val
+    if seen_in_header:
         return found
 
     cookies = getattr(resp, "cookies", None)
@@ -349,6 +356,11 @@ def _quickjs_script_path() -> Path:
     return Path(__file__).resolve().parent / "openai_sentinel_quickjs.js"
 
 
+def _timeout_sec(timeout_ms: int, *, grace_sec: float = 0.0) -> float:
+    base = max(0.5, float(timeout_ms) / 1000.0)
+    return base + max(0.0, float(grace_sec))
+
+
 def _ensure_sdk_file(
     session: Any,
     timeout_ms: int,
@@ -408,7 +420,7 @@ def _ensure_sdk_file(
         sdk_url,
         headers=headers,
         proxies={"http": effective_proxy, "https": effective_proxy} if effective_proxy else None,
-        timeout=max(10, int(timeout_ms / 1000)),
+        timeout=_timeout_sec(timeout_ms),
     )
     if getattr(resp, "status_code", 0) != 200:
         raise RuntimeError(f"Failed to download sdk.js: HTTP {resp.status_code}")
@@ -709,7 +721,7 @@ def _run_quickjs_action(
         input=json.dumps(body, ensure_ascii=False),
         text=True,
         capture_output=True,
-        timeout=max(10, int(timeout_ms / 1000) + 5),
+        timeout=_timeout_sec(timeout_ms, grace_sec=min(1.0, max(0.25, float(timeout_ms) / 4000.0))),
         env=_sanitized_node_env(sdk_file, quickjs_script, timeout_ms),
     )
     if proc.returncode != 0:
@@ -768,7 +780,7 @@ def _fetch_sentinel_challenge(
         data=json.dumps(body, separators=(",", ":")),
         headers=headers,
         proxies={"http": effective_proxy, "https": effective_proxy} if effective_proxy else None,
-        timeout=max(10, int(timeout_ms / 1000)),
+        timeout=_timeout_sec(timeout_ms),
     )
     if getattr(resp, "status_code", 0) != 200:
         raise RuntimeError(f"/sentinel/req HTTP {resp.status_code}")

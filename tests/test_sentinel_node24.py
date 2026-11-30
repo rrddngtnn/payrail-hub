@@ -487,3 +487,113 @@ def test_sentinel_req_and_sdk_download_forward_headers_and_proxy(tmp_path, monke
     assert seen_posts[0]["headers"]["accept-language"] == "en-ID,id;q=0.9"
     assert seen_posts[0]["headers"]["user-agent"] == "Mozilla/5.0 SessionUA Chrome/136"
     assert seen_posts[0]["proxies"] == {"http": "http://u:p@proxy.local:8080", "https": "http://u:p@proxy.local:8080"}
+
+
+def test_extract_oai_sc_explicit_clear_does_not_fall_through_to_resp_cookies():
+    cleared_empty = SimpleNamespace(
+        headers={"set-cookie": "oai-sc=; Path=/; Max-Age=0"},
+        cookies={"oai-sc": "stale_from_jar"},
+    )
+    assert sentinel_quickjs._extract_oai_sc_from_response(cleared_empty) == ""
+
+    cleared_max_age = SimpleNamespace(
+        headers={"set-cookie": "oai-sc=old_val; Path=/; Max-Age=0"},
+        cookies={"oai-sc": "stale_from_jar"},
+    )
+    assert sentinel_quickjs._extract_oai_sc_from_response(cleared_max_age) == ""
+
+    unrelated_header = SimpleNamespace(
+        headers={"set-cookie": "other=1; Path=/"},
+        cookies={"oai-sc": "jar_cookie_ok"},
+    )
+    assert sentinel_quickjs._extract_oai_sc_from_response(unrelated_header) == "jar_cookie_ok"
+
+
+def test_sentinel_short_deadlines_have_no_10s_floor(tmp_path, monkeypatch):
+    timeouts: dict[str, float] = {}
+
+    class _FakeResp:
+        def __init__(self, *, content=b"", json_data=None):
+            self.status_code = 200
+            self.content = content
+            self.text = content.decode("utf-8", errors="ignore")
+            self._json = json_data or {}
+            self.headers = {}
+
+        def json(self):
+            return self._json
+
+    class _FakeSession:
+        def get(self, url, headers=None, proxies=None, timeout=None):
+            timeouts["sdk_get"] = float(timeout)
+            return _FakeResp(content=b"var SentinelSDK=function(t){return t}({});")
+
+        def post(self, url, data=None, headers=None, proxies=None, timeout=None):
+            timeouts["req_post"] = float(timeout)
+            return _FakeResp(json_data={"token": "c_fast_1"})
+
+    monkeypatch.setattr(sentinel_quickjs.tempfile, "gettempdir", lambda: str(tmp_path))
+    sess = _FakeSession()
+    sdk_file = sentinel_quickjs._ensure_sdk_file(sess, 2500, version="deadbeef1234")
+    assert timeouts["sdk_get"] == 2.5
+
+    sentinel_quickjs._fetch_sentinel_challenge(
+        sess,
+        device_id="did-fast",
+        flow="authorize_continue",
+        request_p="req_fast",
+        timeout_ms=3000,
+        version="deadbeef1234",
+    )
+    assert timeouts["req_post"] == 3.0
+
+    def _fake_subproc_run(cmd, **kwargs):
+        timeouts["node_run"] = float(kwargs["timeout"])
+        return SimpleNamespace(returncode=0, stdout='{"request_p":"ok"}', stderr="")
+
+    monkeypatch.setattr(sentinel_quickjs.subprocess, "run", _fake_subproc_run)
+    sentinel_quickjs._run_quickjs_action(
+        action="requirements",
+        sdk_file=sdk_file,
+        quickjs_script=sentinel_quickjs._quickjs_script_path(),
+        payload={"device_id": "did-fast"},
+        timeout_ms=2000,
+    )
+    assert timeouts["node_run"] < 10.0
+    assert timeouts["node_run"] == 2.5
+
+
+def test_checkout_and_approve_sentinel_sync_oai_sc():
+    class _FakeJar:
+        def __init__(self):
+            self.items: list[tuple[str, str, str]] = []
+
+        def set(self, name, value, domain="", path=""):
+            self.items.append((name, value, domain))
+
+    jar = _FakeJar()
+    fake_client = SimpleNamespace(
+        session=SimpleNamespace(cookies=jar),
+        device_id="did-sync-1",
+        proxy="",
+        ua="Mozilla/5.0 Chrome/136.0.7103.120 Safari/537.36",
+        locale="en-IN",
+        accept_language="en-IN,en;q=0.9",
+        sec_ch_ua='"Chromium";v="136"',
+        impersonate="chrome136",
+        sec_ch_ua_platform='"Windows"',
+    )
+
+    def _fake_token(*args, **kwargs):
+        sentinel_quickjs._set_last_oai_sc("sc_checkout_sync_1")
+        return '{"p":"p1","c":"c1","id":"did-sync-1","flow":"chatgpt_checkout"}'
+
+    try:
+        with patch("sentinel_quickjs.get_sentinel_token_via_quickjs", side_effect=_fake_token), \
+             patch("sentinel_quickjs.get_sentinel_so_token_via_quickjs", return_value=None):
+            hdrs = upi_link_service._sentinel_checkout_headers(fake_client, page_url="https://chatgpt.com/pay")
+            assert "OpenAI-Sentinel-Token" in hdrs
+            assert any(name == "oai-sc" and val == "sc_checkout_sync_1" and domain == "auth.openai.com" for name, val, domain in jar.items)
+            assert any(name == "oai-sc" and val == "sc_checkout_sync_1" and domain == "chatgpt.com" for name, val, domain in jar.items)
+    finally:
+        sentinel_quickjs._set_last_oai_sc("")

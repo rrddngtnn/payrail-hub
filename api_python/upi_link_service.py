@@ -894,6 +894,25 @@ def _import_build_sentinel_token():
 
     return _quickjs_adapter
 
+def _sync_sentinel_oai_sc(client: Any, oai_sc: str = '') -> None:
+    val = str(oai_sc or '').strip()
+    if not val:
+        try:
+            from sentinel_quickjs import _get_last_oai_sc
+            val = str(_get_last_oai_sc() or '').strip()
+        except Exception:
+            val = ''
+    if not val:
+        return
+    jar = getattr(getattr(client, 'session', None), 'cookies', None)
+    if jar is None or not hasattr(jar, 'set'):
+        return
+    for domain in ('chatgpt.com', '.chatgpt.com', 'auth.openai.com', '.auth.openai.com'):
+        try:
+            jar.set('oai-sc', val, domain=domain, path='/')
+        except Exception:
+            pass
+
 def _sentinel_checkout_headers(client: UpiHttpClient, *, page_url: str = '') -> dict[str, str]:
     """Sentinel headers required by the current payments/checkout create + update endpoints."""
     out: dict[str, str] = {}
@@ -930,6 +949,7 @@ def _sentinel_checkout_headers(client: UpiHttpClient, *, page_url: str = '') -> 
         if token:
             out['OpenAI-Sentinel-Token'] = token
             out['OAI-Telemetry'] = '[1,null]'
+            _sync_sentinel_oai_sc(client)
     except Exception:
         pass
     return out
@@ -958,6 +978,7 @@ def _attach_approve_sentinel(client: UpiHttpClient, headers: dict[str, str]) -> 
                 out['OpenAI-Sentinel-Token'] = token
                 out['OAI-Telemetry'] = '[1,null]'
                 out['_upi_sentinel_flow'] = flow
+                _sync_sentinel_oai_sc(client)
                 break
         if out.get('OpenAI-Sentinel-Token') and not out.get('OpenAI-Sentinel-SO-Token'):
             try:

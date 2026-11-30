@@ -16,8 +16,10 @@ import string
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import timezone
 from email import policy
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -67,6 +69,7 @@ _RECIPIENT_KEYS = frozenset({
     "to", "recipient", "recipients", "torecipients", "to_address", "recipient_email", "email", "delivered_to",
 })
 _COOKIE_DOMAINS = ("chatgpt.com", ".openai.com")
+_OAI_SC_COOKIE_DOMAINS = ("auth.openai.com", ".auth.openai.com")
 _CHATGPT_TARGET_PATH_PREFIXES = ("/api/auth/", "/backend-api/", "/public-api/")
 _REGION_LOCALES = {
     "IN": ("en-IN,en;q=0.9,hi;q=0.8", "en-IN"),
@@ -229,7 +232,7 @@ def _strip_html_for_otp(text: str) -> str:
     return html_lib.unescape(raw)
 
 
-def _extract_code_from_text(
+def _extract_labeled_code(
     text: str,
     *,
     excluded: tuple[str, ...] = (),
@@ -242,11 +245,65 @@ def _extract_code_from_text(
         allowed = _code_allowed(match.group(1), excluded=excluded, baseline=baseline)
         if allowed:
             return allowed
+    return ""
+
+
+def _extract_unlabeled_code(
+    text: str,
+    *,
+    excluded: tuple[str, ...] = (),
+    baseline: str = "",
+) -> str:
+    cleaned = _strip_html_for_otp(text)
+    if not cleaned:
+        return ""
     for match in _OTP_RE.finditer(cleaned):
         allowed = _code_allowed(match.group(1), excluded=excluded, baseline=baseline)
         if allowed:
             return allowed
     return ""
+
+
+def _extract_code_from_text(
+    text: str,
+    *,
+    excluded: tuple[str, ...] = (),
+    baseline: str = "",
+) -> str:
+    return (
+        _extract_labeled_code(text, excluded=excluded, baseline=baseline)
+        or _extract_unlabeled_code(text, excluded=excluded, baseline=baseline)
+    )
+
+
+def _extract_imap_message_code(
+    *,
+    subject: str,
+    body_text: str,
+    excluded: tuple[str, ...] = (),
+    baseline: str = "",
+) -> str:
+    return (
+        _extract_labeled_code(body_text, excluded=excluded, baseline=baseline)
+        or _extract_labeled_code(subject, excluded=excluded, baseline=baseline)
+        or _extract_unlabeled_code(body_text, excluded=excluded, baseline=baseline)
+        or _extract_unlabeled_code(subject, excluded=excluded, baseline=baseline)
+    )
+
+
+def _message_timestamp(date_header: str) -> float | None:
+    raw = str(date_header or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _find_code(
@@ -373,16 +430,21 @@ def fetch_otp_imap(config: MailConfig, email: str, *, since_ts: float) -> str:
             msg_id_hdr = str(msg.get("Message-ID", "") or "").strip().lower().strip("<>")
             if msg_id_hdr and msg_id_hdr in seen_ids:
                 continue
+            msg_ts = _message_timestamp(str(msg.get("Date", "") or ""))
+            if since_ts and msg_ts is not None and msg_ts < float(since_ts):
+                continue
             sender = str(msg.get("From", "") or "")
             recipient = str(msg.get("To", "") or "")
             if config.sender_contains and config.sender_contains.lower() not in sender.lower():
                 continue
             if config.recipient_contains and config.recipient_contains.lower() not in recipient.lower():
                 continue
+            subject = str(msg.get("Subject", "") or "")
             payload = msg.get_body(preferencelist=("plain", "html"))
             text = payload.get_content() if payload is not None else ""
-            code = _find_code(
-                str(text),
+            code = _extract_imap_message_code(
+                subject=subject,
+                body_text=str(text or ""),
                 excluded=tuple(config.excluded_otps or ()),
                 baseline=str(config.baseline_code or ""),
             )
@@ -582,8 +644,6 @@ def _seed_cookies(session: Any, config: RegistrationConfig, device_id: str, oai_
     if jar is None or not hasattr(jar, "set"):
         return
     values: list[tuple[str, str]] = [("oai-did", device_id)]
-    if oai_sc:
-        values.append(("oai-sc", oai_sc))
     for name, val in (
         ("oaicom-stable-id", config.cookie_stable_id),
         ("__obi", config.cookie_obi),
@@ -598,12 +658,12 @@ def _seed_cookies(session: Any, config: RegistrationConfig, device_id: str, oai_
             values.append((name, str(val).strip()))
     for domain in _COOKIE_DOMAINS:
         for name, val in values:
-            if name == "oai-sc" and not str(val or "").strip():
-                continue
             try:
                 jar.set(name, val, domain=domain, path="/")
             except Exception:
                 pass
+    if str(oai_sc or "").strip():
+        _update_oai_sc_cookie(session, oai_sc)
 
 
 def _update_oai_sc_cookie(session: Any, oai_sc: str) -> None:
@@ -611,7 +671,7 @@ def _update_oai_sc_cookie(session: Any, oai_sc: str) -> None:
     val = str(oai_sc or "").strip()
     if jar is None or not hasattr(jar, "set") or not val:
         return
-    for domain in _COOKIE_DOMAINS:
+    for domain in _OAI_SC_COOKIE_DOMAINS:
         try:
             jar.set("oai-sc", val, domain=domain, path="/")
         except Exception:

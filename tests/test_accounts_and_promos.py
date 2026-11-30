@@ -1363,3 +1363,98 @@ def test_authorize_continue_stage_urls_continue_following_and_passwordless_fallb
     # Sentinel stage page_url bindings
     assert any(s["flow"] == "oauth_create_account" and s["page_url"] == "https://auth.openai.com/about-you" for s in sentinel_stages)
     assert any(s["flow"] == "authorize_continue" and s["page_url"] == "https://auth.openai.com/email-verification" and s["include_so_token"] is False for s in sentinel_stages)
+
+
+def test_fetch_otp_imap_date_filter_subject_fallback_and_html_strip(monkeypatch):
+    from email.utils import formatdate
+
+    now_ts = time.time()
+    old_email = (
+        b"From: OpenAI <noreply@openai.com>\r\n"
+        b"To: demo@example.com\r\n"
+        + f"Date: {formatdate(now_ts - 600, usegmt=True)}\r\n".encode("ascii")
+        + b"Subject: Your ChatGPT code is 111222\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        b"Verification code: 111222\r\n"
+    )
+    noisy_html_subject_email = (
+        b"From: OpenAI <noreply@openai.com>\r\n"
+        b"To: demo@example.com\r\n"
+        + f"Date: {formatdate(now_ts + 10, usegmt=True)}\r\n".encode("ascii")
+        + b"Subject: Your ChatGPT code is 718293\r\n"
+        b"Content-Type: text/html; charset=utf-8\r\n\r\n"
+        b"<html><head><style>.x{color:#334455}</style><script>var n=445566;</script></head>"
+        b"<body><p>Reference 102030. Please check subject.</p></body></html>\r\n"
+    )
+    empty_body_subject_email = (
+        b"From: OpenAI <noreply@openai.com>\r\n"
+        b"To: demo@example.com\r\n"
+        + f"Date: {formatdate(now_ts + 20, usegmt=True)}\r\n".encode("ascii")
+        + b"Subject: Your OpenAI verification code is 607080\r\n"
+        b"Content-Type: text/plain; charset=utf-8\r\n\r\n\r\n"
+    )
+
+    def _make_imap(messages: dict[bytes, bytes]):
+        class FakeImap:
+            def __init__(self, host, port, timeout=15):
+                pass
+
+            def login(self, user, password):
+                return ("OK", [b"ok"])
+
+            def select(self, mailbox):
+                return ("OK", [b"1"])
+
+            def uid(self, command, *args):
+                if command == "SEARCH":
+                    return ("OK", [b" ".join(messages.keys())])
+                if command == "FETCH":
+                    return ("OK", [(args[0] + b" (BODY[])", messages[args[0]])])
+                return ("BAD", [])
+
+            def logout(self):
+                return ("BYE", [])
+
+        return FakeImap
+
+    cfg = MailConfig(
+        mode="imap",
+        imap_host="imap.example.com",
+        imap_user="demo@example.com",
+        imap_password="pw",
+    )
+
+    # Message 1 is old (skipped by Date), message 2 is newer with noisy HTML body -> picks Subject code 718293
+    monkeypatch.setattr(
+        account_factory.imaplib,
+        "IMAP4_SSL",
+        _make_imap({b"1": noisy_html_subject_email, b"2": old_email}),
+    )
+    assert fetch_otp_imap(cfg, "demo@example.com", since_ts=now_ts) == "718293"
+
+    # Only old message present -> returns ""
+    monkeypatch.setattr(account_factory.imaplib, "IMAP4_SSL", _make_imap({b"1": old_email}))
+    assert fetch_otp_imap(cfg, "demo@example.com", since_ts=now_ts) == ""
+
+    # Empty body with code in Subject -> returns 607080
+    monkeypatch.setattr(account_factory.imaplib, "IMAP4_SSL", _make_imap({b"1": empty_body_subject_email}))
+    assert fetch_otp_imap(cfg, "demo@example.com", since_ts=now_ts) == "607080"
+
+
+def test_oai_sc_cookie_scoped_to_auth_openai_domains():
+    class FakeJar:
+        def __init__(self):
+            self.items: list[tuple[str, str, str]] = []
+
+        def set(self, name, value, domain="", path=""):
+            self.items.append((name, value, domain))
+
+    session = SimpleNamespace(cookies=FakeJar())
+    cfg = RegistrationConfig(email="scope@example.com")
+    account_factory._seed_cookies(session, cfg, "did_scope_1", oai_sc="sc_scoped_1")
+
+    did_domains = {domain for name, _, domain in session.cookies.items if name == "oai-did"}
+    sc_domains = {domain for name, _, domain in session.cookies.items if name == "oai-sc"}
+    assert did_domains == {"chatgpt.com", ".openai.com"}
+    assert sc_domains == {"auth.openai.com", ".auth.openai.com"}
+    assert "chatgpt.com" not in sc_domains
