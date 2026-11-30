@@ -50,7 +50,8 @@ payrail-hub/
     rail_specs.py      # per-rail parameters (country, currency, method type)
     response_alias.py  # additive schema-compatible response aliases
     session_auth.py    # token normalization, cookie reassembly, and JWT claim parsing
-    upi_link_service.py  # UPI rail + shared extraction engine
+    stripe_pages_flow.py  # Stripe payment_pages (cs_live) checkout, approve pool, redirect polling
+    upi_link_service.py  # extraction engine entrypoints and shared orchestration glue
     ideal_link_service.py  # iDEAL rail (NL/EUR)
     pix_link_service.py    # Pix rail (BR/BRL)
     gopay_link_service.py  # GoPay rail (ID/IDR)

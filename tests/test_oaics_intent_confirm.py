@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from api_python import http_client, oaics_flow, upi_link_service as svc  # noqa: E402
+from api_python import http_client, oaics_flow, stripe_pages_flow, upi_link_service as svc  # noqa: E402
 from api_python.rail_specs import GOPAY_SPEC  # noqa: E402
 
 
@@ -107,7 +107,7 @@ def test_unusual_activity_is_retryable_with_fresh_sid():
 
 def test_cs_phase_honors_separate_stripe_client_signature():
     import inspect
-    sig = inspect.signature(svc._run_upi_india_phase)
+    sig = inspect.signature(stripe_pages_flow._run_upi_india_phase)
     assert "stripe_client" in sig.parameters
     assert "stripe_proxy" in sig.parameters
 

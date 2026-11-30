@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from api_python import oaics_flow, poll_fallback, upi_link_service  # noqa: E402
+from api_python import oaics_flow, poll_fallback, stripe_pages_flow, upi_link_service  # noqa: E402
 
 
 def test_engine_imports_poll_fallback_module():
@@ -14,8 +14,9 @@ def test_engine_imports_poll_fallback_module():
     assert hasattr(poll_fallback, "extract_intent_id")
     assert hasattr(poll_fallback, "build_intent_url")
     assert hasattr(poll_fallback, "extract_intent_redirect")
-    src = open(upi_link_service.__file__, encoding="utf-8").read()
+    src = open(stripe_pages_flow.__file__, encoding="utf-8").read()
     assert "from .poll_fallback import" in src or "from poll_fallback import" in src
+    assert upi_link_service.stripe_pages_flow is stripe_pages_flow
 
 
 def test_engine_oaics_runtime_does_not_use_legacy_redirect_extractor():

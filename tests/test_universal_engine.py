@@ -429,8 +429,9 @@ def test_token_and_session_cookie_parsing():
 
 
 def test_gopay_approve_pool_defaults_disabled_and_fresh_sid():
+    from api_python.proxy_routing import _proxy_with_fresh_sid
     from api_python.rail_specs import GOPAY_SPEC
-    from api_python.upi_link_service import _approve_pool, _proxy_with_fresh_sid
+    from api_python.stripe_pages_flow import _approve_pool
 
     for key in ("PAYRAIL_APPROVE_POOL_KEEP", "PAYRAIL_APPROVE_POOL_MAX"):
         os.environ.pop(key, None)
@@ -446,7 +447,7 @@ def test_gopay_approve_pool_defaults_disabled_and_fresh_sid():
 
 def test_gopay_midtrans_redirect_chain_and_action_extraction():
     from api_python.rail_specs import GOPAY_SPEC
-    from api_python.upi_link_service import (
+    from api_python.stripe_pages_flow import (
         _extract_redirect_url,
         _find_upi_action_url,
         _resolve_external_redirect,
@@ -508,7 +509,7 @@ def test_gopay_midtrans_redirect_chain_and_action_extraction():
 def test_gopay_modern_runtime_helpers_and_id_provinces():
     from api_python.gopay_runtime import apply_runtime_fingerprint, extract_attestation, extract_gopay_redirect
     from api_python.identity import generate_billing_identity
-    from api_python.upi_link_service import _stripe_confirm_return_url, _stripe_poll_form
+    from api_python.stripe_pages_flow import _stripe_confirm_return_url, _stripe_poll_form
 
     saved = _clear_payrail_override_env()
     try:
@@ -548,13 +549,9 @@ def test_gopay_modern_runtime_helpers_and_id_provinces():
 def test_universal_custom_spec_overrides_and_no_hardcode():
     from api_python.gopay_runtime import apply_runtime_fingerprint, attestation_from_env
     from api_python.identity import env_billing_identity
+    from api_python.proxy_routing import _proxy_with_fresh_sid, proxy_for_region
     from api_python.rail_specs import GOPAY_SPEC, build_custom_spec
-    from api_python.upi_link_service import (
-        _proxy_with_fresh_sid,
-        _resolve_pool_config,
-        _stripe_confirm_return_url,
-        proxy_for_region,
-    )
+    from api_python.stripe_pages_flow import _resolve_pool_config, _stripe_confirm_return_url
 
     saved = _clear_payrail_override_env()
     try:

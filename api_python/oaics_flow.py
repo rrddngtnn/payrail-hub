@@ -8,12 +8,13 @@ from typing import Any
 from urllib.parse import urlencode
 
 try:  # package import
-    from . import http_client
+    from . import http_client, stripe_pages_flow
     from .identity import BillingIdentity, env_billing_identity
     from .response_alias import apply_extract_aliases
     from .session_auth import _jwt_email
 except ImportError:  # flat import
     import http_client
+    import stripe_pages_flow
     from identity import BillingIdentity, env_billing_identity
     from response_alias import apply_extract_aliases
     from session_auth import _jwt_email
@@ -450,9 +451,9 @@ def _run_oaics_elements_path(
     step('oaics-a elements session', 'ok', f'sid={elements_session_id[:18]}; cfg={elements_config_id[:12]}')
 
     return_url_host = svc._resolve_return_url_host(spec, opts)
-    base_return_url = svc._first_string(state, ['return_url', 'success_url']) or svc._chatgpt_success_return_url(cs_id, processor_entity)
+    base_return_url = svc._first_string(state, ['return_url', 'success_url']) or stripe_pages_flow._chatgpt_success_return_url(cs_id, processor_entity)
     return_url = (
-        svc._stripe_confirm_return_url(cs_id, processor_entity, base_return_url, rail_id=spec.rail_id, return_url_host=return_url_host)
+        stripe_pages_flow._stripe_confirm_return_url(cs_id, processor_entity, base_return_url, rail_id=spec.rail_id, return_url_host=return_url_host)
         if base_return_url.startswith('https://checkout.stripe.com')
         else base_return_url
     )
@@ -471,9 +472,9 @@ def _run_oaics_elements_path(
     if amount_max is not None and confirm_due is not None and confirm_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-a amount policy failed after confirm: amount={confirm_due}')
     raw_redirect = (
-        svc._extract_redirect_url(confirmed, spec)
+        stripe_pages_flow._extract_redirect_url(confirmed, spec)
         or extract_redirect_candidate(confirmed, spec)
-        or svc._extract_rail_from_text(confirm_text, spec)
+        or stripe_pages_flow._extract_rail_from_text(confirm_text, spec)
     )
     intent_payload: dict[str, Any] = {}
     if not raw_redirect:
@@ -490,7 +491,7 @@ def _run_oaics_elements_path(
             step('oaics-a stripe intent confirm', 'ok', f'{intent_id}; redirect={bool(raw_redirect)}')
     if not raw_redirect:
         raise RuntimeError(f'oaics-a checkout/confirm returned no redirect: {confirm_text[:240]}')
-    long_url = svc._resolve_external_redirect(stripe_client, raw_redirect, stripe_proxy, spec=spec) or raw_redirect
+    long_url = stripe_pages_flow._resolve_external_redirect(stripe_client, raw_redirect, stripe_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
     qr_fields: dict[str, Any] = {}
     try:
@@ -621,13 +622,13 @@ def _run_oaics_custom_method_path(
     if amount_max is not None and oaics_due is not None and oaics_due > amount_max:
         raise RuntimeError(f'{spec.rail_id} oaics-b amount policy failed: amount={oaics_due}')
     raw_redirect = (
-        svc._extract_redirect_url(started, spec)
+        stripe_pages_flow._extract_redirect_url(started, spec)
         or extract_redirect_candidate(started, spec)
         or svc._first_string(started.get('next_action') if isinstance(started.get('next_action'), dict) else {}, ['url'])
     )
     if not raw_redirect:
         raise RuntimeError(f'oaics-b custom_payment_method/start returned no redirect: {text[:240]}')
-    long_url = svc._resolve_external_redirect(eff_stripe_client, raw_redirect, eff_stripe_proxy, spec=spec) or raw_redirect
+    long_url = stripe_pages_flow._resolve_external_redirect(eff_stripe_client, raw_redirect, eff_stripe_proxy, spec=spec) or raw_redirect
     step('provider redirect', 'ok', long_url)
     result = {
         'success': True,
