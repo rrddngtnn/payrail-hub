@@ -103,7 +103,7 @@ Validate an account's token, current plan, and promo coupon eligibility before s
 - **CLI**:
 
 ```bash
-python scripts/run_upi_extract_local.py --session-file session.json --precheck --coupon plus-1-month-free
+python scripts/payrail_extract.py --session-file session.json --precheck --coupon plus-1-month-free
 ```
 
 Prints compact JSON and exits `0` when `ok && eligible`, or `4` when ineligible, already paid, or token invalid (without starting extraction).

@@ -9,12 +9,100 @@ from __future__ import annotations
 import os
 import random
 import re
+import ssl
 import uuid
 from typing import Any
 from urllib.parse import quote
 
 DEFAULT_LOCAL_PROXY = ""
 _DISABLED_OPTION_VALUES = frozenset({'none', 'off', '0', 'false', 'unlimited'})
+
+_RETRYABLE_PROXY_CLASS_NAMES = frozenset({
+    'Timeout',
+    'ConnectTimeout',
+    'ReadTimeout',
+    'TimeoutError',
+    'SSLError',
+    'SSLCertVerificationError',
+    'CertificateVerifyError',
+})
+_RETRYABLE_CURL_CODES = frozenset({
+    28,  # CURLE_OPERATION_TIMEDOUT
+    35,  # CURLE_SSL_CONNECT_ERROR
+    51,  # CURLE_PEER_FAILED_VERIFICATION (legacy)
+    56,  # CURLE_RECV_ERROR (proxy CONNECT 502 / recv failure)
+    58,  # CURLE_SSL_CERTPROBLEM
+    60,  # CURLE_PEER_FAILED_VERIFICATION (SSL certificate problem)
+    77,  # CURLE_SSL_CACERT_BADFILE
+})
+_CONNECT_502_RE = re.compile(
+    r'\b(?:connect|tunnel)\b[^.\n]*\b502\b|\b502\b[^.\n]*\b(?:connect|tunnel)\b',
+    re.I,
+)
+_CURL_56_RE = re.compile(r'\bcurl(?:\s+error)?\s*[:(]?\s*\(?\s*56\b', re.I)
+_CURL_SSL_OR_TIMEOUT_RE = re.compile(
+    r'\bcurl(?:\s+error)?\s*[:(]?\s*\(?\s*(?:28|35|51|58|60|77)\b',
+    re.I,
+)
+_APP_HTTP_400_401_RE = re.compile(
+    r'\b(?:http\s+(?:400|401)|status(?:_code)?\s*[=:]\s*(?:400|401)|token-401)\b',
+    re.I,
+)
+_SSL_CERT_MARKERS = (
+    'ssl certificate',
+    'certificate verify failed',
+    'certificate_verify_failed',
+    'cert verify failed',
+    'self-signed certificate',
+    'self signed certificate',
+    'unable to get local issuer certificate',
+    'unable to verify the first certificate',
+    'ssl: certificate',
+    'ssl_error',
+    'ssl connect error',
+    'curle_peer_failed_verification',
+    'curle_ssl_certproblem',
+    'curle_ssl_cacert',
+    'x509: certificate',
+)
+_TIMEOUT_MARKERS = (
+    'timed out',
+    'timeout',
+    'curle_operation_timedout',
+)
+
+
+def is_retryable_proxy_error(exc: BaseException) -> bool:
+    """Return True only for proxy/network failures eligible for SID rotation retry.
+
+    Triggers on CONNECT 502, curl 56, SSL certificate failures, and timeouts.
+    Excludes HTTP 400/401 application errors.
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur or '')
+        low = msg.lower()
+        if isinstance(cur, (TimeoutError, ssl.SSLError)):
+            return True
+        if type(cur).__name__ in _RETRYABLE_PROXY_CLASS_NAMES:
+            return True
+        code = getattr(cur, 'code', None)
+        if isinstance(code, int) and code in _RETRYABLE_CURL_CODES:
+            return True
+        if _CONNECT_502_RE.search(msg):
+            return True
+        if _CURL_56_RE.search(msg) or 'curle_recv_error' in low:
+            return True
+        if _CURL_SSL_OR_TIMEOUT_RE.search(msg):
+            return True
+        if any(marker in low for marker in _SSL_CERT_MARKERS):
+            return True
+        if not _APP_HTTP_400_401_RE.search(msg) and any(marker in low for marker in _TIMEOUT_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _is_disabled_option(raw: Any) -> bool:

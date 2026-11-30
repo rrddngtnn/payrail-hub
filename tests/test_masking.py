@@ -9,9 +9,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 
 def _load_cli_module():
-    """Load scripts/run_upi_extract_local.py without running main()."""
-    path = os.path.join(os.path.dirname(__file__), "..", "scripts", "run_upi_extract_local.py")
-    spec = importlib.util.spec_from_file_location("run_upi_extract_local", path)
+    """Load scripts/payrail_extract.py without running main()."""
+    path = os.path.join(os.path.dirname(__file__), "..", "scripts", "payrail_extract.py")
+    spec = importlib.util.spec_from_file_location("payrail_extract", path)
     assert spec is not None and spec.loader is not None
     # The CLI imports api_python.* relative to repo root; ensure it's on sys.path
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

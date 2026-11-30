@@ -621,7 +621,7 @@ def test_fastapi_precheck_endpoint_auth_csrf_and_response(monkeypatch):
 
 
 def test_cli_precheck_eligible_and_ineligible_skip_extraction(monkeypatch, capsys):
-    import scripts.run_upi_extract_local as cli
+    import scripts.payrail_extract as cli
 
     def forbid_extract(*args, **kwargs):
         raise AssertionError("extract_upi_link must NOT be called during --precheck")
@@ -645,7 +645,7 @@ def test_cli_precheck_eligible_and_ineligible_skip_extraction(monkeypatch, capsy
         monkeypatch.setattr(
             sys,
             "argv",
-            ["run_upi_extract_local.py", "--session-file", sess_path, "--precheck", "--coupon", "custom-promo"],
+            ["payrail_extract.py", "--session-file", sess_path, "--precheck", "--coupon", "custom-promo"],
         )
         code = cli.main()
         out = capsys.readouterr().out.strip()
@@ -664,7 +664,7 @@ def test_cli_precheck_eligible_and_ineligible_skip_extraction(monkeypatch, capsy
         monkeypatch.setattr(
             sys,
             "argv",
-            ["run_upi_extract_local.py", "--session-file", sess_path, "--precheck"],
+            ["payrail_extract.py", "--session-file", sess_path, "--precheck"],
         )
         code2 = cli.main()
         out2 = capsys.readouterr().out.strip()

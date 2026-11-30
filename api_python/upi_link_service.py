@@ -16,6 +16,7 @@ except ImportError:  # flat import (scripts/ adds api_python/ to sys.path)
     import session_auth
     import stripe_pages_flow
 MAX_REBUILD_ATTEMPTS = 2
+RESOLVE_TOKEN_PROXY_RETRY_ATTEMPTS = 3
 AMOUNT_POLICY_MAX = 50000
 
 
@@ -172,61 +173,118 @@ def _resolve_return_url_host(spec: Any, opts: dict[str, Any]) -> str:
         return str(spec.resolve_return_url_host('') or '').strip()
     return ''
 
-def _refresh_session_metadata(session_token: str, proxy: str, device_id: str) -> dict[str, Any]:
+def _refresh_session_metadata(
+    session_token: str,
+    proxy: str,
+    device_id: str,
+    *,
+    base_proxy: str = '',
+    max_attempts: int = RESOLVE_TOKEN_PROXY_RETRY_ATTEMPTS,
+) -> dict[str, Any]:
     from curl_cffi import requests as cr
     token = str(session_token or '').strip()
     if not token:
         return {}
-    proxy_url = str(proxy or '').strip()
-    session = cr.Session(impersonate='chrome131')
-    session.trust_env = False
-    for name in session_auth.SESSION_COOKIE_NAMES:
+    current_proxy = str(proxy or '').strip()
+    rotation_source = str(base_proxy or current_proxy).strip()
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        active_proxy = (
+            proxy_routing._proxy_with_fresh_sid(rotation_source)
+            if attempt > 1 and rotation_source
+            else current_proxy
+        )
+        session = cr.Session(impersonate='chrome131')
+        session.trust_env = False
+        for name in session_auth.SESSION_COOKIE_NAMES:
+            try:
+                session.cookies.set(name, token, domain='chatgpt.com', path='/')
+            except Exception:
+                pass
         try:
-            session.cookies.set(name, token, domain='chatgpt.com', path='/')
-        except Exception:
-            pass
-    try:
-        r = session.get('https://chatgpt.com/api/auth/session?refresh=true', headers={'Accept': 'application/json', 'Referer': 'https://chatgpt.com/', 'Origin': 'https://chatgpt.com', 'oai-device-id': device_id}, proxies={'http': proxy_url, 'https': proxy_url} if proxy_url else None, timeout=30)
-        if r.status_code != 200:
-            return {}
-        data = r.json() if r.text else {}
-        if not isinstance(data, dict):
-            return {}
-        access_token = str(data.get('accessToken') or '').strip()
-        rotated_pairs: list[tuple[str, str]] = []
-        try:
-            jar = getattr(session.cookies, 'jar', None)
-            if jar is not None:
-                for c in jar:
-                    cname = str(getattr(c, 'name', '') or '').strip()
-                    cval = str(getattr(c, 'value', '') or '').strip()
-                    if cname and cval:
-                        rotated_pairs.append((cname, cval))
-            elif hasattr(session.cookies, 'items'):
-                for cname, cval in session.cookies.items():
-                    rotated_pairs.append((str(cname), str(cval)))
-        except Exception:
-            pass
-        new_session_token = session_auth._reassemble_chunked_session_cookies(rotated_pairs) or token
-        user_obj = data.get('user') if isinstance(data.get('user'), dict) else {}
-        account_obj = data.get('account') if isinstance(data.get('account'), dict) else {}
-        return {
-            'session': data,
-            'accessToken': access_token,
-            'sessionToken': new_session_token,
-            'planType': str(account_obj.get('planType') or data.get('planType') or '').strip(),
-            'email': str(user_obj.get('email') or '').strip(),
-            'account_id': str(account_obj.get('id') or (session_auth._jwt_account_id(access_token) if access_token else '') or '').strip(),
-            'session_rotated': bool(new_session_token and new_session_token != token),
-        }
-    except Exception:
-        return {}
-    finally:
-        session.close()
+            r = session.get(
+                'https://chatgpt.com/api/auth/session?refresh=true',
+                headers={
+                    'Accept': 'application/json',
+                    'Referer': 'https://chatgpt.com/',
+                    'Origin': 'https://chatgpt.com',
+                    'oai-device-id': device_id,
+                },
+                proxies={'http': active_proxy, 'https': active_proxy} if active_proxy else None,
+                timeout=30,
+            )
+            if r.status_code != 200:
+                return {}
+            data = r.json() if r.text else {}
+            if not isinstance(data, dict):
+                return {}
+            access_token = str(data.get('accessToken') or '').strip()
+            rotated_pairs: list[tuple[str, str]] = []
+            try:
+                jar = getattr(session.cookies, 'jar', None)
+                if jar is not None:
+                    for c in jar:
+                        cname = str(getattr(c, 'name', '') or '').strip()
+                        cval = str(getattr(c, 'value', '') or '').strip()
+                        if cname and cval:
+                            rotated_pairs.append((cname, cval))
+                elif hasattr(session.cookies, 'items'):
+                    for cname, cval in session.cookies.items():
+                        rotated_pairs.append((str(cname), str(cval)))
+            except Exception:
+                pass
+            new_session_token = session_auth._reassemble_chunked_session_cookies(rotated_pairs) or token
+            user_obj = data.get('user') if isinstance(data.get('user'), dict) else {}
+            account_obj = data.get('account') if isinstance(data.get('account'), dict) else {}
+            return {
+                'session': data,
+                'accessToken': access_token,
+                'sessionToken': new_session_token,
+                'planType': str(account_obj.get('planType') or data.get('planType') or '').strip(),
+                'email': str(user_obj.get('email') or '').strip(),
+                'account_id': str(account_obj.get('id') or (session_auth._jwt_account_id(access_token) if access_token else '') or '').strip(),
+                'session_rotated': bool(new_session_token and new_session_token != token),
+            }
+        except Exception as exc:
+            if attempt >= attempts or not proxy_routing.is_retryable_proxy_error(exc):
+                return {}
+        finally:
+            session.close()
+    return {}
 
 def _refresh_access_token_from_session(session_token: str, proxy: str, device_id: str) -> str:
     meta = _refresh_session_metadata(session_token, proxy, device_id)
     return str(meta.get('accessToken') or '').strip()
+
+def _request_with_sid_retry(
+    client: http_client.UpiHttpClient,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    proxy: str,
+    base_proxy: str = '',
+    max_attempts: int = RESOLVE_TOKEN_PROXY_RETRY_ATTEMPTS,
+) -> tuple[int, str, dict[str, str], str]:
+    attempts = max(1, int(max_attempts))
+    current_proxy = str(proxy or '').strip()
+    rotation_source = str(base_proxy or current_proxy).strip()
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        active_proxy = (
+            proxy_routing._proxy_with_fresh_sid(rotation_source)
+            if attempt > 1 and rotation_source
+            else current_proxy
+        )
+        try:
+            st, body, resp_headers = client.request(method, url, headers=headers, proxy=active_proxy)
+            return (st, body, resp_headers, active_proxy)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts or not proxy_routing.is_retryable_proxy_error(exc):
+                raise
+    assert last_exc is not None
+    raise last_exc
 
 def resolve_upi_access_token(raw: str, proxy: str='', *, region: str='', spec: Any=None) -> str:
     token = session_auth.normalize_access_token(raw)
@@ -245,17 +303,32 @@ def resolve_upi_access_token(raw: str, proxy: str='', *, region: str='', spec: A
     accept_lang = getattr(spec, 'accept_language', '') if spec is not None else ''
     browser_loc = getattr(spec, 'browser_locale', '') if spec is not None else ''
     client = http_client.UpiHttpClient(proxy_url, region=eff_region, accept_language=accept_lang, locale=browser_loc)
+    active_proxy = proxy_url
     try:
         if token:
-            st, _, _ = client.request('GET', 'https://chatgpt.com/backend-api/me', headers=http_client._chatgpt_headers(client, token), proxy=proxy_url)
+            st, _, _, active_proxy = _request_with_sid_retry(
+                client,
+                'GET',
+                'https://chatgpt.com/backend-api/me',
+                headers=http_client._chatgpt_headers(client, token),
+                proxy=active_proxy,
+                base_proxy=proxy_url,
+            )
             if st == 200:
                 return token
         if not session_token:
             return token
-        fresh = _refresh_access_token_from_session(session_token, proxy_url, client.device_id)
+        fresh = _refresh_access_token_from_session(session_token, active_proxy, client.device_id)
         if not fresh:
             return token
-        st2, _, _ = client.request('GET', 'https://chatgpt.com/backend-api/me', headers=http_client._chatgpt_headers(client, fresh), proxy=proxy_url)
+        st2, _, _, active_proxy = _request_with_sid_retry(
+            client,
+            'GET',
+            'https://chatgpt.com/backend-api/me',
+            headers=http_client._chatgpt_headers(client, fresh),
+            proxy=active_proxy,
+            base_proxy=proxy_url,
+        )
         return fresh if st2 == 200 else token
     finally:
         client.close()
