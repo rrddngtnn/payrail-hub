@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from .rail_specs import PIX_SPEC
-from . import upi_link_service as engine
+from . import job_queue, upi_link_service as engine
 
 
 def resolve_pix_proxy() -> str:
@@ -45,4 +45,4 @@ class PixRail:
         return engine.get_upi_link_status(job_id)
 
     def recover_stale(self, max_age_sec: int | None = None) -> int:
-        return engine.recover_stale_upi_records(max_age_sec=max_age_sec)
+        return job_queue.recover_stale_upi_records(max_age_sec=max_age_sec)

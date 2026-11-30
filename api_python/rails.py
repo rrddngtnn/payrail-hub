@@ -37,7 +37,7 @@ class RailService(Protocol):
 
 def upi_service_adapter():
     """Adapt the existing UPI service module to the RailService protocol."""
-    from . import upi_link_service as svc
+    from . import job_queue, upi_link_service as svc
 
     class _UpiRail:
         rail_id = "upi"
@@ -49,7 +49,7 @@ def upi_service_adapter():
             return svc.get_upi_link_status(job_id)
 
         def recover_stale(self, max_age_sec: int | None = None) -> int:
-            return svc.recover_stale_upi_records(max_age_sec=max_age_sec)
+            return job_queue.recover_stale_upi_records(max_age_sec=max_age_sec)
 
     return _UpiRail()
 
@@ -73,7 +73,7 @@ def get_rail(rail_id: str) -> RailService:
 
 
 def _spec_service_adapter(spec_rail_id: str) -> RailService:
-    from . import upi_link_service as svc
+    from . import job_queue, upi_link_service as svc
 
     class _SpecRail:
         rail_id = spec_rail_id
@@ -85,7 +85,7 @@ def _spec_service_adapter(spec_rail_id: str) -> RailService:
             return svc.get_upi_link_status(job_id)
 
         def recover_stale(self, max_age_sec: int | None = None) -> int:
-            return svc.recover_stale_upi_records(max_age_sec=max_age_sec)
+            return job_queue.recover_stale_upi_records(max_age_sec=max_age_sec)
 
     return _SpecRail()
 

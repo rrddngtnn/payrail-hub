@@ -371,7 +371,7 @@ def test_sentinel_quickjs_sanitized_env_and_toggle():
 
 
 def test_stale_job_does_not_execute_worker():
-    from api_python import db, upi_link_admin_service as admin, upi_link_service as svc
+    from api_python import db, job_queue, upi_link_admin_service as admin, upi_link_service as svc
 
     with tempfile.TemporaryDirectory() as tmp:
         prev_root = os.environ.get("VERIFY_APP_ROOT")
@@ -382,7 +382,7 @@ def test_stale_job_does_not_execute_worker():
             db.init_database()
             jid = "deadbeef" * 4
             admin.insert_upi_link_record(job_id=jid, rail_id="ideal", status="failed", fail_stage="stale_timeout", result_message="Job timed out")
-            svc._set_job({"job_id": jid, "rail_id": "ideal", "status": "failed", "error": "Job timed out", "created_at": 1.0, "updated_at": 1.0})
+            job_queue._set_job({"job_id": jid, "rail_id": "ideal", "status": "failed", "error": "Job timed out", "created_at": 1.0, "updated_at": 1.0})
             # _run_job must exit immediately without touching the already-failed DB record
             svc._run_job(jid, "invalid-token", "http://unused:1", "owner")
             rec = admin.list_upi_link_records(rail="ideal")["items"][0]

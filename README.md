@@ -43,6 +43,7 @@ payrail-hub/
   api_python/          # FastAPI application package
     http_client.py     # curl_cffi Chrome client, locale defaults, and request headers
     identity.py        # locale-aware autofill billing identity
+    job_queue.py       # job state, single-concurrency queue lock, stale recovery, debug artifacts
     proxy_routing.py   # proxy resolution and region rewriting helpers
     rails.py           # rail registration & routing contract
     rail_specs.py      # per-rail parameters (country, currency, method type)

@@ -10,11 +10,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlparse
 try:  # package import (api_python.upi_link_service)
-    from . import http_client
+    from . import http_client, job_queue
     from .identity import BillingIdentity, env_billing_identity, generate_billing_identity  # noqa: F401 — re-exported for consumers
     from .response_alias import apply_extract_aliases
 except ImportError:  # flat import (scripts/ adds api_python/ to sys.path)
     import http_client
+    import job_queue
     from identity import BillingIdentity, env_billing_identity, generate_billing_identity  # noqa: F401
     from response_alias import apply_extract_aliases
 try:  # package import
@@ -47,10 +48,6 @@ except ImportError:  # flat import
         _extract_session_token_from_raw, _find_token, _jwt_payload,
         _jwt_account_id, _jwt_email,
     )
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 MAX_APPROVE_ATTEMPTS = 6
 MAX_REBUILD_ATTEMPTS = 2
 AMOUNT_POLICY_MAX = 50000
@@ -215,306 +212,8 @@ STRIPE_INTERMEDIATE_HOP_RE = re.compile('^https://(?:hooks\\.stripe\\.com/redire
 STRIPE_UPI_INSTRUCTIONS_RE = re.compile('https://payments\\.stripe\\.com/upi/instructions/[^\\s\\"\'<>]+', re.I)
 HTML_META_REFRESH_RE = re.compile(r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+url=([^"\'\s>]+)', re.I)
 JS_LOCATION_REDIRECT_RE = re.compile(r'(?:window\.location(?:\.href)?|location\.replace)\s*(?:=|\()\s*["\'](https?://[^"\'\s<>]+)["\']', re.I)
-_JOB_LOCK = threading.Lock()
-_JOBS: dict[str, dict[str, Any]] = {}
-_JOB_TTL_SEC = 3600
-UPI_JOB_STALE_SEC = 360
 MAX_REDIRECT_POLL_ATTEMPTS = 15
 APPROVED_REDIRECT_POLL_ATTEMPTS = 20
-UPI_EXTRACT_CONCURRENCY = 1
-UPI_EXTRACT_QUEUE_WAIT_SEC = 600
-
-def _extract_lock_path() -> str:
-    return os.path.join(_jobs_dir(), '.global-extract.lock')
-
-def _queue_state_path() -> str:
-    return os.path.join(_jobs_dir(), '.queue-state.json')
-
-def _read_queue_state() -> dict[str, Any]:
-    path = _queue_state_path()
-    if not os.path.isfile(path):
-        return {'active_job_id': '', 'waiting': []}
-    try:
-        with open(path, encoding='utf-8') as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            return {'active_job_id': '', 'waiting': []}
-        waiting = [str(x).strip() for x in data.get('waiting') or [] if str(x).strip()]
-        return {'active_job_id': str(data.get('active_job_id') or '').strip(), 'waiting': waiting}
-    except Exception:
-        return {'active_job_id': '', 'waiting': []}
-
-def _write_queue_state(state: dict[str, Any]) -> None:
-    path = _queue_state_path()
-    tmp = f'{path}.tmp'
-    payload = {'active_job_id': str(state.get('active_job_id') or '').strip(), 'waiting': [str(x).strip() for x in state.get('waiting') or [] if str(x).strip()], 'updated_at': time.time()}
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        json.dump(payload, fh, ensure_ascii=False)
-    os.replace(tmp, path)
-
-def _queue_register_waiting(job_id: str) -> None:
-    jid = str(job_id or '').strip()
-    if not jid:
-        return
-    with _JOB_LOCK:
-        state = _read_queue_state()
-        waiting = [x for x in state.get('waiting') or [] if x != jid]
-        waiting.append(jid)
-        state['waiting'] = waiting
-        _write_queue_state(state)
-
-def _queue_set_active(job_id: str) -> None:
-    jid = str(job_id or '').strip()
-    if not jid:
-        return
-    with _JOB_LOCK:
-        state = _read_queue_state()
-        state['waiting'] = [x for x in state.get('waiting') or [] if x != jid]
-        state['active_job_id'] = jid
-        _write_queue_state(state)
-
-def _queue_unregister(job_id: str) -> None:
-    jid = str(job_id or '').strip()
-    if not jid:
-        return
-    with _JOB_LOCK:
-        state = _read_queue_state()
-        state['waiting'] = [x for x in state.get('waiting') or [] if x != jid]
-        if str(state.get('active_job_id') or '') == jid:
-            state['active_job_id'] = ''
-        _write_queue_state(state)
-
-def get_upi_queue_snapshot(job_id: str='') -> dict[str, Any]:
-    jid = str(job_id or '').strip()
-    state = _read_queue_state()
-    active = str(state.get('active_job_id') or '').strip()
-    waiting = list(state.get('waiting') or [])
-    running_count = 1 if active else 0
-    queue_size = running_count + len(waiting)
-    if jid and jid == active:
-        return {'queue_status': 'running', 'queue_ahead': 0, 'queue_size': queue_size}
-    if jid and jid in waiting:
-        idx = waiting.index(jid)
-        ahead = idx + (1 if active else 0)
-        return {'queue_status': 'queued', 'queue_ahead': ahead, 'queue_size': queue_size}
-    if jid:
-        job = _get_job(jid) or {}
-        out = job.get('output') if isinstance(job.get('output'), dict) else {}
-        steps = out.get('steps') if isinstance(out.get('steps'), list) else []
-        for step in reversed(steps):
-            if not isinstance(step, dict):
-                continue
-            if str(step.get('name') or '') == 'queue wait' and str(step.get('status') or '') == 'queued':
-                return {'queue_status': 'queued', 'queue_ahead': max(1, queue_size - 1) if queue_size > 0 else 1, 'queue_size': queue_size}
-            if str(step.get('name') or '') == 'queue wait' and str(step.get('status') or '') == 'ok':
-                break
-    return {'queue_status': 'running' if active and (not jid) else '', 'queue_ahead': 0, 'queue_size': queue_size}
-
-def _acquire_extract_slot(job_id: str) -> int:
-    if fcntl is None:
-        return -1
-    if UPI_EXTRACT_CONCURRENCY != 1:
-        return -1
-    path = _extract_lock_path()
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 420)
-    deadline = time.time() + UPI_EXTRACT_QUEUE_WAIT_SEC
-    queued = False
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if queued:
-                _persist_job_progress(job_id, steps=[{'name': 'queue wait', 'status': 'ok', 'detail': 'Extract slot acquired; starting'}], status='processing')
-            return fd
-        except BlockingIOError:
-            if not queued:
-                queued = True
-                _persist_job_progress(job_id, steps=[{'name': 'queue wait', 'status': 'queued', 'detail': 'Another extraction is running; queued (1 concurrent account max)'}], status='processing')
-            job = _get_job(job_id)
-            if job and str(job.get('status') or '') != 'processing':
-                os.close(fd)
-                raise RuntimeError(str(job.get('error') or 'Job is no longer active while waiting in queue'))
-            if time.time() >= deadline:
-                os.close(fd)
-                raise RuntimeError('extract queue timeout: another extraction is still running; retry later')
-            time.sleep(2.0)
-
-def _release_extract_slot(fd: int) -> None:
-    if fd < 0 or fcntl is None:
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-def _recover_stale_job(job: dict[str, Any]) -> dict[str, Any]:
-    if str(job.get('status') or '') != 'processing':
-        return job
-    updated = float(job.get('updated_at') or job.get('created_at') or 0)
-    if not updated or time.time() - updated < UPI_JOB_STALE_SEC:
-        return job
-    jid = str(job.get('job_id') or '').strip()
-    reason = 'Job timed out. Please obtain a fresh Session and retry.'
-    steps: list[dict[str, str]] = []
-    out = job.get('output')
-    if isinstance(out, dict) and isinstance(out.get('steps'), list):
-        steps = out.get('steps') or []
-    try:
-        from .upi_link_admin_service import finalize_upi_link_record
-        finalize_upi_link_record(jid, status='failed', result_message=reason, result_message_raw=reason, steps_json=json.dumps(steps, ensure_ascii=False), fail_stage='stale_timeout')
-    except Exception:
-        pass
-    stale = dict(job)
-    stale['status'] = 'failed'
-    stale['error'] = reason
-    stale['updated_at'] = time.time()
-    _set_job(stale)
-    return stale
-
-def recover_stale_upi_records(max_age_sec: int | None=None) -> int:
-    age = int(max_age_sec or UPI_JOB_STALE_SEC)
-    reason = 'Job timed out. Please obtain a fresh Session and retry.'
-    n = 0
-    try:
-        from .db import get_primary_db
-        from .upi_link_admin_service import finalize_upi_link_record
-        with get_primary_db() as c:
-            rows = c.execute(
-                "SELECT job_id FROM upi_link_extractions "
-                "WHERE status = ? AND updated_at < datetime('now', ?)",
-                ('processing', f'-{age} seconds'),
-            ).fetchall()
-        for row in rows:
-            jid = str(row['job_id'] or '').strip()
-            if not jid:
-                continue
-            job = _get_job(jid) or {}
-            updated = float(job.get('updated_at') or job.get('created_at') or 0)
-            if updated and time.time() - updated < age:
-                continue
-            steps: list[dict[str, str]] = []
-            out = job.get('output')
-            if isinstance(out, dict) and isinstance(out.get('steps'), list):
-                steps = out.get('steps') or []
-            finalize_upi_link_record(jid, status='failed', result_message=reason, result_message_raw=reason, steps_json=json.dumps(steps, ensure_ascii=False), fail_stage='stale_timeout')
-            _patch_job(jid, status='failed', error=reason)
-            _queue_unregister(jid)
-            n += 1
-    except Exception:
-        pass
-    return n
-
-def _jobs_dir() -> str:
-    path = os.path.join(_project_root(), 'run-output', 'upi-link-jobs')
-    os.makedirs(path, exist_ok=True)
-    return path
-
-def _job_file(job_id: str) -> str:
-    safe = re.sub('[^a-f0-9]', '', str(job_id or '').lower())
-    if not safe:
-        safe = 'invalid'
-    return os.path.join(_jobs_dir(), f'{safe}.json')
-
-def _read_job_file(job_id: str) -> dict[str, Any] | None:
-    path = _job_file(job_id)
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding='utf-8') as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-def _write_job_file(job: dict[str, Any]) -> None:
-    job_id = str(job.get('job_id') or '').strip()
-    if not job_id:
-        return
-    path = _job_file(job_id)
-    tmp = f'{path}.tmp'
-    payload = json.dumps(job, ensure_ascii=False)
-    with open(tmp, 'w', encoding='utf-8') as fh:
-        fh.write(payload)
-    os.replace(tmp, path)
-
-def _get_job(job_id: str) -> dict[str, Any] | None:
-    with _JOB_LOCK:
-        job = _JOBS.get(job_id) or _read_job_file(job_id)
-        if job:
-            _JOBS[job_id] = job
-        return job
-
-def _set_job(job: dict[str, Any]) -> None:
-    job_id = str(job.get('job_id') or '').strip()
-    if not job_id:
-        return
-    with _JOB_LOCK:
-        _JOBS[job_id] = job
-        _write_job_file(job)
-
-def _patch_job(job_id: str, **fields: Any) -> dict[str, Any]:
-    with _JOB_LOCK:
-        job = dict(_JOBS.get(job_id) or _read_job_file(job_id) or {'job_id': job_id})
-        job.update(fields)
-        job['updated_at'] = time.time()
-        _JOBS[job_id] = job
-        _write_job_file(job)
-        return job
-
-def _debug_dir() -> str:
-    path = os.path.join(_project_root(), 'run-output', 'upi-link-debug')
-    os.makedirs(path, exist_ok=True)
-    return path
-
-def _infer_fail_stage(steps: list[dict[str, str]], error: str) -> str:
-    err = str(error or '').lower()
-    if steps:
-        last = str(steps[-1].get('name') or '')
-        if last:
-            return last
-    if '401' in err or 'token_revoked' in err or 'oauth token' in err:
-        return 'checkout_auth'
-    if 'approve' in err:
-        return 'approve'
-    if 'redirect' in err or 'poll' in err:
-        return 'stripe_redirect_poll'
-    if 'amount policy' in err or 'promo' in err:
-        return 'promotion_amount'
-    if 'stale' in err or 'timeout' in err:
-        return 'stale_timeout'
-    if 'checkout' in err:
-        return 'checkout'
-    return 'unknown'
-
-def _write_debug_artifact(job_id: str, payload: dict[str, Any]) -> None:
-    jid = re.sub('[^a-f0-9]', '', str(job_id or '').lower())
-    if not jid:
-        return
-    path = os.path.join(_debug_dir(), f'{jid}.json')
-    tmp = f'{path}.tmp'
-    body = json.dumps(payload, ensure_ascii=False, indent=2)
-    try:
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            fh.write(body)
-        os.replace(tmp, path)
-    except Exception:
-        pass
-
-def _persist_job_progress(job_id: str, *, steps: list[dict[str, str]], status: str='processing', error: str='', debug: dict[str, Any] | None=None) -> None:
-    jid = str(job_id or '').strip()
-    if not jid:
-        return
-    from .portal_tools_service import sanitize_upi_extract_message
-    safe_error = sanitize_upi_extract_message(error)
-    safe_steps = []
-    for item in steps:
-        safe = dict(item)
-        safe['detail'] = sanitize_upi_extract_message(safe.get('detail'))
-        safe_steps.append(safe)
-    _patch_job(jid, status=status, error=safe_error, output={'steps': safe_steps})
-    _write_debug_artifact(jid, {'job_id': jid, 'status': status, 'error': safe_error, 'steps': safe_steps, 'debug': debug or {}, 'updated_at': time.time()})
 
 def _refresh_session_metadata(session_token: str, proxy: str, device_id: str) -> dict[str, Any]:
     from curl_cffi import requests as cr
@@ -2564,31 +2263,31 @@ def _run_job(
     def step_hook(steps: list[dict[str, str]]) -> None:
         nonlocal steps_snapshot
         steps_snapshot = steps
-        _persist_job_progress(job_id, steps=steps, debug=debug_ctx)
+        job_queue._persist_job_progress(job_id, steps=steps, debug=debug_ctx)
     lock_fd = -1
-    _queue_register_waiting(job_id)
+    job_queue._queue_register_waiting(job_id)
     try:
-        lock_fd = _acquire_extract_slot(job_id)
-        existing = _get_job(job_id)
+        lock_fd = job_queue._acquire_extract_slot(job_id)
+        existing = job_queue._get_job(job_id)
         if existing and str(existing.get('status') or '') != 'processing':
             return
-        _queue_set_active(job_id)
+        job_queue._queue_set_active(job_id)
         output = extract_upi_link(access_token, proxy=proxy, job_id=job_id, on_step=step_hook, spec=spec, options=opts)
         steps = output.get('steps') or steps_snapshot
         finalize_upi_link_record(job_id, status='completed', rail_id=spec.rail_id, long_url=str(output.get('long_url') or '').strip(), currency=str(output.get('currency') or spec.currency), result_message='', steps_json=json.dumps(steps, ensure_ascii=False), debug_json=json.dumps({**debug_ctx, 'amount': output.get('amount')}, ensure_ascii=False), amount=output.get('amount'))
-        _write_debug_artifact(job_id, {'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'completed', 'steps': steps, 'debug': debug_ctx, 'output': output, 'updated_at': time.time()})
-        _patch_job(job_id, status='completed', output=output, error='')
+        job_queue._write_debug_artifact(job_id, {'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'completed', 'steps': steps, 'debug': debug_ctx, 'output': output, 'updated_at': time.time()})
+        job_queue._patch_job(job_id, status='completed', output=output, error='')
     except Exception as exc:
-        job = _get_job(job_id) or {}
+        job = job_queue._get_job(job_id) or {}
         steps = steps_snapshot or ((job.get('output') or {}).get('steps') if isinstance(job.get('output'), dict) else []) or []
         raw = sanitize_upi_extract_message(exc)
-        fail_stage = _infer_fail_stage(steps, raw)
+        fail_stage = job_queue._infer_fail_stage(steps, raw)
         finalize_upi_link_record(job_id, status='failed', rail_id=spec.rail_id, currency=spec.currency, result_message=raw, result_message_raw=raw, steps_json=json.dumps(steps, ensure_ascii=False), debug_json=json.dumps(debug_ctx, ensure_ascii=False), fail_stage=fail_stage)
-        _write_debug_artifact(job_id, {'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'failed', 'error': raw, 'fail_stage': fail_stage, 'steps': steps, 'debug': debug_ctx, 'updated_at': time.time()})
-        _patch_job(job_id, status='failed', error=raw, output={'steps': steps})
+        job_queue._write_debug_artifact(job_id, {'job_id': job_id, 'rail_id': spec.rail_id, 'status': 'failed', 'error': raw, 'fail_stage': fail_stage, 'steps': steps, 'debug': debug_ctx, 'updated_at': time.time()})
+        job_queue._patch_job(job_id, status='failed', error=raw, output={'steps': steps})
     finally:
-        _release_extract_slot(lock_fd)
-        _queue_unregister(job_id)
+        job_queue._release_extract_slot(lock_fd)
+        job_queue._queue_unregister(job_id)
 
 def start_rail_extract(
     rail_id: str,
@@ -2643,9 +2342,9 @@ def start_rail_extract(
             'promotion_proxy': promo_proxy_masked,
         }, ensure_ascii=False),
     )
-    _set_job({'job_id': job_id, 'rail_id': effective_spec.rail_id, 'status': 'processing', 'user_id': str(user_id or ''), 'error': '', 'output': None, 'created_at': now, 'updated_at': now})
+    job_queue._set_job({'job_id': job_id, 'rail_id': effective_spec.rail_id, 'status': 'processing', 'user_id': str(user_id or ''), 'error': '', 'output': None, 'created_at': now, 'updated_at': now})
     threading.Thread(target=_run_job, args=(job_id, raw_session, resolved_proxy, user_id), kwargs={'spec': effective_spec, 'options': opts}, daemon=True, name=f'payrail-{effective_spec.rail_id}-{job_id[:8]}').start()
-    return {'success': True, 'job_id': job_id, 'rail_id': effective_spec.rail_id, 'status': 'processing', **get_upi_queue_snapshot(job_id)}
+    return {'success': True, 'job_id': job_id, 'rail_id': effective_spec.rail_id, 'status': 'processing', **job_queue.get_upi_queue_snapshot(job_id)}
 
 def start_upi_link_extract(
     access_token: str,
@@ -2660,12 +2359,12 @@ def get_upi_link_status(job_id: str, *, user_id: str='') -> dict[str, Any]:
     jid = str(job_id or '').strip()
     if not jid:
         return {'success': False, 'error': 'Missing job_id'}
-    job = _get_job(jid)
+    job = job_queue._get_job(jid)
     if not job:
         return {'success': False, 'error': 'Job not found or expired'}
-    job = _recover_stale_job(job)
+    job = job_queue._recover_stale_job(job)
     created = float(job.get('created_at') or 0)
-    if created and time.time() - created > _JOB_TTL_SEC:
+    if created and time.time() - created > job_queue._JOB_TTL_SEC:
         return {'success': False, 'error': 'Job not found or expired'}
     owner = str(job.get('user_id') or '')
     if owner and user_id and (owner != str(user_id)):
@@ -2675,7 +2374,7 @@ def get_upi_link_status(job_id: str, *, user_id: str='') -> dict[str, Any]:
     rail_id = str(job.get('rail_id') or '').strip()
     payload: dict[str, Any] = {'success': True, 'job_id': jid, 'rail_id': rail_id, 'status': status, 'error': sanitize_upi_extract_message(job.get('error'))}
     if status == 'processing':
-        payload.update(get_upi_queue_snapshot(jid))
+        payload.update(job_queue.get_upi_queue_snapshot(jid))
     output = job.get('output')
     if isinstance(output, dict):
         eff_rail = str(output.get('rail_id') or rail_id).strip()
