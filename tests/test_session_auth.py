@@ -25,7 +25,7 @@ def test_session_auth_is_pure_leaf():
     assert "normalize_access_token" in src
 
 
-def test_upi_link_service_reexports_session_auth_helpers():
+def test_session_auth_owns_symbols_without_aliases_on_upi_link_service():
     moved = (
         "SESSION_COOKIE_NAMES",
         "_looks_like_jwt",
@@ -39,7 +39,9 @@ def test_upi_link_service_reexports_session_auth_helpers():
         "_jwt_email",
     )
     for name in moved:
-        assert getattr(upi_link_service, name) is getattr(session_auth, name), name
+        assert hasattr(session_auth, name), name
+        assert not hasattr(upi_link_service, name), f"unexpected alias {name} on upi_link_service"
+    assert upi_link_service.session_auth is session_auth
     assert upi_link_service.resolve_upi_access_token.__module__ == upi_link_service.__name__
 
 

@@ -447,7 +447,7 @@ def test_fastapi_account_routes_and_extract_body():
 
 def test_quoted_jwt_and_precheck_token_normalization():
     from api_python.precheck import _extract_token_and_hint_email
-    from api_python.upi_link_service import normalize_access_token
+    from api_python.session_auth import normalize_access_token
 
     token = "a.b.c"
     quoted = json.dumps(token)

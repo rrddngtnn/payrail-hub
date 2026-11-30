@@ -44,11 +44,13 @@ from .upi_link_admin_service import (
     set_upi_link_submit_override,
 )
 from .job_queue import recover_stale_upi_records
-from .upi_link_service import (
-    get_upi_link_status,
+from .proxy_routing import (
     resolve_rail_proxy,
     resolve_upi_promotion_proxy,
     resolve_upi_proxy,
+)
+from .upi_link_service import (
+    get_upi_link_status,
     start_rail_extract,
 )
 

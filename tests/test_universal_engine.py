@@ -16,7 +16,7 @@ def _clear_proxy_env():
 
 
 def test_proxy_for_region_dataimpulse_and_generic():
-    from api_python.upi_link_service import proxy_for_region, _proxy_with_fresh_sid
+    from api_python.proxy_routing import proxy_for_region, _proxy_with_fresh_sid
 
     di = "http://user__cr.in;sessttl.30:pass@gw.example.com:10000"
     assert proxy_for_region(di, "NL") == "http://user__cr.nl;sessttl.30:pass@gw.example.com:10000"
@@ -43,7 +43,7 @@ def test_proxy_for_region_dataimpulse_and_generic():
 
 
 def test_resolve_rail_proxy_precedence():
-    from api_python.upi_link_service import resolve_rail_proxy
+    from api_python.proxy_routing import resolve_rail_proxy
 
     with tempfile.TemporaryDirectory() as empty_root:
         prev_root = os.environ.get("VERIFY_APP_ROOT")
@@ -401,7 +401,7 @@ def test_stale_job_does_not_execute_worker():
 
 def test_token_and_session_cookie_parsing():
     import json
-    from api_python.upi_link_service import _extract_session_token_from_raw, normalize_access_token
+    from api_python.session_auth import _extract_session_token_from_raw, normalize_access_token
 
     jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sigpart1234567890"
     assert normalize_access_token(jwt) == jwt

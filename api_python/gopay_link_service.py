@@ -12,11 +12,11 @@ from __future__ import annotations
 from typing import Any
 
 from .rail_specs import GOPAY_SPEC
-from . import job_queue, upi_link_service as engine
+from . import job_queue, proxy_routing, upi_link_service as engine
 
 
 def resolve_gopay_proxy() -> str:
-    return engine.resolve_rail_proxy("gopay")
+    return proxy_routing.resolve_rail_proxy("gopay")
 
 
 def extract_gopay_link(

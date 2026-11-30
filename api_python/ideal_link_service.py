@@ -12,11 +12,11 @@ from __future__ import annotations
 from typing import Any
 
 from .rail_specs import IDEAL_SPEC
-from . import job_queue, upi_link_service as engine
+from . import job_queue, proxy_routing, upi_link_service as engine
 
 
 def resolve_ideal_proxy() -> str:
-    return engine.resolve_rail_proxy("ideal")
+    return proxy_routing.resolve_rail_proxy("ideal")
 
 
 def extract_ideal_link(

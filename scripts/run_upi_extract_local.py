@@ -12,8 +12,9 @@ try:
     from api_python.precheck import precheck_account, resolve_default_coupon
 except ImportError:
     from precheck import precheck_account, resolve_default_coupon
+from proxy_routing import resolve_rail_proxy
 from rail_specs import SPECS, build_custom_spec, get_spec
-from upi_link_service import extract_upi_link, resolve_rail_proxy, resolve_upi_access_token
+from upi_link_service import extract_upi_link, resolve_upi_access_token
 
 
 def _mask_proxy_url(proxy: str) -> str:

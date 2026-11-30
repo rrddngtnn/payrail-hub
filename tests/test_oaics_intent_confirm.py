@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from api_python import http_client, oaics_flow, stripe_pages_flow, upi_link_service as svc  # noqa: E402
+from api_python import http_client, oaics_flow, proxy_routing, stripe_pages_flow, upi_link_service as svc  # noqa: E402
 from api_python.rail_specs import GOPAY_SPEC  # noqa: E402
 
 
@@ -37,12 +37,12 @@ def test_apply_proxy_empty_string_clears_base_proxy():
 
 
 def test_resolve_stripe_proxy_routes(monkeypatch):
-    assert svc._resolve_stripe_proxy("http://regional.invalid") == "http://regional.invalid"
-    assert svc._resolve_stripe_proxy("http://regional.invalid", options={"direct_stripe": True}) == ""
-    assert svc._resolve_stripe_proxy("http://regional.invalid", options={"stripeProxy": "http://stripe.invalid"}) == "http://stripe.invalid"
-    assert svc._resolve_stripe_proxy("http://regional.invalid", options={"stripe_proxy": "direct"}) == ""
+    assert proxy_routing._resolve_stripe_proxy("http://regional.invalid") == "http://regional.invalid"
+    assert proxy_routing._resolve_stripe_proxy("http://regional.invalid", options={"direct_stripe": True}) == ""
+    assert proxy_routing._resolve_stripe_proxy("http://regional.invalid", options={"stripeProxy": "http://stripe.invalid"}) == "http://stripe.invalid"
+    assert proxy_routing._resolve_stripe_proxy("http://regional.invalid", options={"stripe_proxy": "direct"}) == ""
     monkeypatch.setenv("PAYRAIL_STRIPE_PROXY_GOPAY", "http://env.invalid")
-    assert svc._resolve_stripe_proxy("http://regional.invalid", spec=GOPAY_SPEC) == "http://env.invalid"
+    assert proxy_routing._resolve_stripe_proxy("http://regional.invalid", spec=GOPAY_SPEC) == "http://env.invalid"
     monkeypatch.delenv("PAYRAIL_STRIPE_PROXY_GOPAY")
 
 
@@ -100,7 +100,7 @@ def test_unusual_activity_is_retryable_with_fresh_sid():
     exc = RuntimeError("checkout create failed: HTTP 400 {\"detail\":\"Our systems have detected unusual activity. Please try again later.\"}")
     assert svc._is_rebuild_retryable(exc) is True
     base = "http://res-id-Lsid-123456789-TTL-3600:pass@proxy.invalid:443"
-    rotated = svc._proxy_with_fresh_sid(base)
+    rotated = proxy_routing._proxy_with_fresh_sid(base)
     assert rotated != base
     assert "-Lsid-" in rotated and "-TTL-3600" in rotated
 

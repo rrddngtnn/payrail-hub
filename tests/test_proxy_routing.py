@@ -16,12 +16,30 @@ def test_proxy_routing_is_pure_configuration_leaf():
     assert "proxy_for_region" in src
 
 
-def test_upi_link_service_reexports_proxy_helpers():
-    assert upi_link_service.proxy_for_region is proxy_routing.proxy_for_region
-    assert upi_link_service.resolve_rail_proxy is proxy_routing.resolve_rail_proxy
-    assert upi_link_service._resolve_stripe_proxy is proxy_routing._resolve_stripe_proxy
-    assert upi_link_service._proxy_with_fresh_sid is proxy_routing._proxy_with_fresh_sid
-    assert upi_link_service._normalize_options is proxy_routing._normalize_options
+def test_proxy_routing_owns_symbols_without_aliases_on_upi_link_service():
+    moved = (
+        "DEFAULT_LOCAL_PROXY",
+        "_DISABLED_OPTION_VALUES",
+        "_is_disabled_option",
+        "_normalize_options",
+        "_project_root",
+        "_mask_proxy_summary",
+        "_proxy_with_fresh_sid",
+        "_load_env_file",
+        "resolve_upi_proxy",
+        "resolve_rail_proxy",
+        "_resolve_stripe_proxy",
+        "_load_chatgpt_rt_env_file",
+        "_parse_rt_proxy_line",
+        "_rt_proxy_from_env",
+        "resolve_upi_promotion_proxy",
+        "_uses_lowercase_proxy_region",
+        "proxy_for_region",
+    )
+    for name in moved:
+        assert hasattr(proxy_routing, name), name
+        assert not hasattr(upi_link_service, name), f"unexpected alias {name} on upi_link_service"
+    assert upi_link_service.proxy_routing is proxy_routing
 
 
 def test_create_account_cli_imports_proxy_leaf_not_engine():

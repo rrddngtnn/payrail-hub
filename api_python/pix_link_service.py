@@ -11,11 +11,11 @@ from __future__ import annotations
 from typing import Any
 
 from .rail_specs import PIX_SPEC
-from . import job_queue, upi_link_service as engine
+from . import job_queue, proxy_routing, upi_link_service as engine
 
 
 def resolve_pix_proxy() -> str:
-    return engine.resolve_rail_proxy("pix")
+    return proxy_routing.resolve_rail_proxy("pix")
 
 
 def extract_pix_link(

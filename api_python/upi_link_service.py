@@ -7,46 +7,14 @@ import uuid
 from typing import Any
 from urllib.parse import quote
 try:  # package import (api_python.upi_link_service)
-    from . import http_client, job_queue, oaics_flow, stripe_pages_flow
-    from .identity import BillingIdentity, env_billing_identity, generate_billing_identity  # noqa: F401 — re-exported for consumers
-    from .response_alias import apply_extract_aliases
+    from . import http_client, job_queue, oaics_flow, proxy_routing, session_auth, stripe_pages_flow
 except ImportError:  # flat import (scripts/ adds api_python/ to sys.path)
     import http_client
     import job_queue
     import oaics_flow
+    import proxy_routing
+    import session_auth
     import stripe_pages_flow
-    from identity import BillingIdentity, env_billing_identity, generate_billing_identity  # noqa: F401
-    from response_alias import apply_extract_aliases
-try:  # package import
-    from .proxy_routing import (  # noqa: F401 — re-exported for existing callers
-        DEFAULT_LOCAL_PROXY, _DISABLED_OPTION_VALUES, _is_disabled_option, _normalize_options,
-        _project_root, _mask_proxy_summary, _proxy_with_fresh_sid, _load_env_file,
-        resolve_upi_proxy, resolve_rail_proxy, _resolve_stripe_proxy,
-        _load_chatgpt_rt_env_file, _parse_rt_proxy_line, _rt_proxy_from_env,
-        resolve_upi_promotion_proxy, _uses_lowercase_proxy_region, proxy_for_region,
-    )
-except ImportError:  # flat import
-    from proxy_routing import (  # noqa: F401
-        DEFAULT_LOCAL_PROXY, _DISABLED_OPTION_VALUES, _is_disabled_option, _normalize_options,
-        _project_root, _mask_proxy_summary, _proxy_with_fresh_sid, _load_env_file,
-        resolve_upi_proxy, resolve_rail_proxy, _resolve_stripe_proxy,
-        _load_chatgpt_rt_env_file, _parse_rt_proxy_line, _rt_proxy_from_env,
-        resolve_upi_promotion_proxy, _uses_lowercase_proxy_region, proxy_for_region,
-    )
-try:  # package import
-    from .session_auth import (  # noqa: F401 — re-exported for existing callers
-        SESSION_COOKIE_NAMES, _looks_like_jwt, normalize_access_token,
-        _reassemble_chunked_session_cookies, _find_session_token_in_obj,
-        _extract_session_token_from_raw, _find_token, _jwt_payload,
-        _jwt_account_id, _jwt_email,
-    )
-except ImportError:  # flat import
-    from session_auth import (  # noqa: F401
-        SESSION_COOKIE_NAMES, _looks_like_jwt, normalize_access_token,
-        _reassemble_chunked_session_cookies, _find_session_token_in_obj,
-        _extract_session_token_from_raw, _find_token, _jwt_payload,
-        _jwt_account_id, _jwt_email,
-    )
 MAX_REBUILD_ATTEMPTS = 2
 AMOUNT_POLICY_MAX = 50000
 
@@ -147,7 +115,7 @@ def _default_stripe_version() -> str:
 
 
 def _resolve_stripe_version(spec: Any = None, options: dict[str, Any] | None = None) -> str:
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     opt_val = str(opts.get('stripe_version') or '').strip()
     if opt_val:
         return opt_val
@@ -161,7 +129,7 @@ def _resolve_stripe_version(spec: Any = None, options: dict[str, Any] | None = N
 
 
 def _resolve_stripe_runtime_version(spec: Any = None, options: dict[str, Any] | None = None) -> str:
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     opt_val = str(opts.get('stripe_runtime_version') or '').strip()
     if opt_val:
         return opt_val
@@ -178,10 +146,10 @@ def _resolve_stripe_runtime_version(spec: Any = None, options: dict[str, Any] | 
 
 
 def _resolve_promo_coupon(spec: Any = None, options: dict[str, Any] | None = None) -> str:
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     if 'promo_campaign_id' in opts and opts['promo_campaign_id'] is not None:
         raw = str(opts['promo_campaign_id']).strip()
-        return '' if (not raw or _is_disabled_option(raw)) else raw
+        return '' if (not raw or proxy_routing._is_disabled_option(raw)) else raw
     if spec is not None and hasattr(spec, 'resolve_promo_campaign'):
         return str(spec.resolve_promo_campaign() or '').strip()
     rid = str(getattr(spec, 'rail_id', '') or '').strip().upper()
@@ -190,14 +158,14 @@ def _resolve_promo_coupon(spec: Any = None, options: dict[str, Any] | None = Non
     for key in keys:
         val = str(os.environ.get(key) or '').strip()
         if val:
-            return '' if _is_disabled_option(val) else val
+            return '' if proxy_routing._is_disabled_option(val) else val
     return ''
 
 
 def _resolve_return_url_host(spec: Any, opts: dict[str, Any]) -> str:
     if 'return_url_host' in opts and opts['return_url_host'] is not None:
         raw = str(opts['return_url_host']).strip()
-        if not raw or _is_disabled_option(raw):
+        if not raw or proxy_routing._is_disabled_option(raw):
             return ''
         return raw
     if spec is not None and hasattr(spec, 'resolve_return_url_host'):
@@ -212,7 +180,7 @@ def _refresh_session_metadata(session_token: str, proxy: str, device_id: str) ->
     proxy_url = str(proxy or '').strip()
     session = cr.Session(impersonate='chrome131')
     session.trust_env = False
-    for name in SESSION_COOKIE_NAMES:
+    for name in session_auth.SESSION_COOKIE_NAMES:
         try:
             session.cookies.set(name, token, domain='chatgpt.com', path='/')
         except Exception:
@@ -239,7 +207,7 @@ def _refresh_session_metadata(session_token: str, proxy: str, device_id: str) ->
                     rotated_pairs.append((str(cname), str(cval)))
         except Exception:
             pass
-        new_session_token = _reassemble_chunked_session_cookies(rotated_pairs) or token
+        new_session_token = session_auth._reassemble_chunked_session_cookies(rotated_pairs) or token
         user_obj = data.get('user') if isinstance(data.get('user'), dict) else {}
         account_obj = data.get('account') if isinstance(data.get('account'), dict) else {}
         return {
@@ -248,7 +216,7 @@ def _refresh_session_metadata(session_token: str, proxy: str, device_id: str) ->
             'sessionToken': new_session_token,
             'planType': str(account_obj.get('planType') or data.get('planType') or '').strip(),
             'email': str(user_obj.get('email') or '').strip(),
-            'account_id': str(account_obj.get('id') or (_jwt_account_id(access_token) if access_token else '') or '').strip(),
+            'account_id': str(account_obj.get('id') or (session_auth._jwt_account_id(access_token) if access_token else '') or '').strip(),
             'session_rotated': bool(new_session_token and new_session_token != token),
         }
     except Exception:
@@ -261,17 +229,17 @@ def _refresh_access_token_from_session(session_token: str, proxy: str, device_id
     return str(meta.get('accessToken') or '').strip()
 
 def resolve_upi_access_token(raw: str, proxy: str='', *, region: str='', spec: Any=None) -> str:
-    token = normalize_access_token(raw)
-    session_token = _extract_session_token_from_raw(raw)
+    token = session_auth.normalize_access_token(raw)
+    session_token = session_auth._extract_session_token_from_raw(raw)
     if not token and not session_token:
         return ''
     eff_region = str(region or (getattr(spec, 'country', '') if spec is not None else '') or '').strip().upper()
     if proxy:
         proxy_url = str(proxy).strip()
     elif spec is not None:
-        proxy_url = str(resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
+        proxy_url = str(proxy_routing.resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
     else:
-        proxy_url = str(resolve_upi_proxy() or '').strip()
+        proxy_url = str(proxy_routing.resolve_upi_proxy() or '').strip()
     if not proxy_url:
         return token
     accept_lang = getattr(spec, 'accept_language', '') if spec is not None else ''
@@ -300,10 +268,10 @@ def _fetch_promo_coupon_state(token: str, proxy: str, *, coupon: str='', promo_r
     client = _spawn_region_client(proxy, eff_region, promotion=True, override_proxy=override_proxy, spec=spec)
     try:
         headers = http_client._chatgpt_headers(client, token, promotion=True)
-        account_id = _jwt_account_id(token)
+        account_id = session_auth._jwt_account_id(token)
         if account_id:
             headers['ChatGPT-Account-Id'] = account_id
-        promo_proxy = client.base_proxy or resolve_upi_promotion_proxy(proxy, promotion_region=eff_region, override_proxy=override_proxy, spec=spec)
+        promo_proxy = client.base_proxy or proxy_routing.resolve_upi_promotion_proxy(proxy, promotion_region=eff_region, override_proxy=override_proxy, spec=spec)
         url = f'https://chatgpt.com/backend-api/promo_campaign/check_coupon?coupon={quote(eff_coupon, safe="")}&is_coupon_from_query_param=true'
         status, text, _ = client.request('GET', url, headers=headers, proxy=promo_proxy)
         if status >= 400:
@@ -338,12 +306,12 @@ def _assert_upi_promo_eligible(token: str, proxy: str, *, state: str | None=None
 def _spawn_region_client(base_proxy: str, region: str, *, fresh_sid: bool=False, promotion: bool=False, accept_language: str='', locale: str='', override_proxy: str='', spec: Any=None) -> http_client.UpiHttpClient:
     eff_region = str(region or (getattr(spec, 'country', '') if spec is not None else '') or '').strip().upper()
     if promotion:
-        proxy = resolve_upi_promotion_proxy(base_proxy, promotion_region=eff_region, override_proxy=override_proxy, spec=spec)
+        proxy = proxy_routing.resolve_upi_promotion_proxy(base_proxy, promotion_region=eff_region, override_proxy=override_proxy, spec=spec)
     else:
         source_proxy = str(override_proxy or base_proxy or '').strip()
-        proxy = (proxy_for_region(source_proxy, eff_region) or source_proxy) if eff_region else source_proxy
+        proxy = (proxy_routing.proxy_for_region(source_proxy, eff_region) or source_proxy) if eff_region else source_proxy
         if fresh_sid:
-            proxy = _proxy_with_fresh_sid(proxy)
+            proxy = proxy_routing._proxy_with_fresh_sid(proxy)
     return http_client.UpiHttpClient(proxy, region=eff_region, accept_language=accept_language, locale=locale)
 
 def _warmup_india_client(client: http_client.UpiHttpClient, token: str, proxy: str) -> None:
@@ -650,13 +618,13 @@ def extract_upi_link(
         from .rail_specs import UPI_SPEC
     except ImportError:
         from rail_specs import UPI_SPEC
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     spec = (spec or UPI_SPEC).with_overrides(opts)
-    proxy_url = str(proxy or opts.get('proxy') or resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
+    proxy_url = str(proxy or opts.get('proxy') or proxy_routing.resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
     if not proxy_url:
         raise RuntimeError(f'proxy is required for {spec.rail_id} extraction')
     raw_session = str(access_token or '').strip()
-    orig_token = normalize_access_token(raw_session)
+    orig_token = session_auth.normalize_access_token(raw_session)
     token = resolve_upi_access_token(raw_session, proxy_url, region=spec.country, spec=spec)
     if not token:
         raise ValueError('Access Token is required')
@@ -674,7 +642,7 @@ def extract_upi_link(
         step('session refresh', 'ok', 'accessToken refreshed via sessionToken')
     max_attempts = _resolve_positive_int(opts.get('retry_count'), MAX_REBUILD_ATTEMPTS, minimum=1, maximum=10)
     for attempt in range(1, max_attempts + 1):
-        active_proxy = _proxy_with_fresh_sid(proxy_url) if attempt > 1 else proxy_url
+        active_proxy = proxy_routing._proxy_with_fresh_sid(proxy_url) if attempt > 1 else proxy_url
         if attempt > 1:
             step('rebuild checkout', 'info', f'attempt {attempt}/{max_attempts}; fresh SID')
         client = http_client.UpiHttpClient(active_proxy, region=spec.country, accept_language=spec.accept_language, locale=spec.browser_locale)
@@ -709,12 +677,12 @@ def _run_upi_attempt(
     options: dict[str, Any] | None = None,
     job_id: str = '',
 ) -> dict[str, Any]:
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     stripe_version = _resolve_stripe_version(spec, opts)
     sessionshift_bridge = _resolve_sessionshift_bridge(opts)
     india_base = client.base_proxy
-    checkout_proxy = proxy_for_region(india_base, spec.country) or india_base
-    stripe_proxy = _resolve_stripe_proxy(checkout_proxy, spec=spec, options=opts)
+    checkout_proxy = proxy_routing.proxy_for_region(india_base, spec.country) or india_base
+    stripe_proxy = proxy_routing._resolve_stripe_proxy(checkout_proxy, spec=spec, options=opts)
     headers = http_client._chatgpt_headers(client, token, sessionshift_bridge=sessionshift_bridge)
     step('browser fingerprint', 'ok', f'{spec.country} chrome TLS={client.impersonate}; ua=Chrome/{client.chrome_full}; locale={client.locale}; did={client.device_id[:8]}')
     http_client._human_pause('short')
@@ -750,7 +718,7 @@ def _run_upi_attempt(
             account_id = _acct
             ch['ChatGPT-Account-Id'] = _acct
     except ImportError:
-        account_id = _jwt_account_id(token)
+        account_id = session_auth._jwt_account_id(token)
         if account_id:
             ch['ChatGPT-Account-Id'] = account_id
     headers['cookie'] = http_client._merged_cookie_header(client)
@@ -834,9 +802,9 @@ def _run_upi_attempt(
         if needs_promo_update:
             promo_override = str(opts.get('promotion_proxy') or '').strip()
             vn_client = _spawn_region_client(india_base, promo_region, promotion=True, override_proxy=promo_override, spec=spec)
-            promotion_proxy = vn_client.base_proxy or resolve_upi_promotion_proxy(india_base, promotion_region=promo_region, override_proxy=promo_override, spec=spec)
+            promotion_proxy = vn_client.base_proxy or proxy_routing.resolve_upi_promotion_proxy(india_base, promotion_region=promo_region, override_proxy=promo_override, spec=spec)
             promo_headers = http_client._chatgpt_headers(vn_client, token, promotion=True, sessionshift_bridge=sessionshift_bridge)
-            step(f'{promo_region} promo fingerprint', 'ok', f'{promo_region} chrome TLS={vn_client.impersonate}; locale={vn_client.locale}; did={vn_client.device_id[:8]}; proxy={_mask_proxy_summary(promotion_proxy)}')
+            step(f'{promo_region} promo fingerprint', 'ok', f'{promo_region} chrome TLS={vn_client.impersonate}; locale={vn_client.locale}; did={vn_client.device_id[:8]}; proxy={proxy_routing._mask_proxy_summary(promotion_proxy)}')
             http_client._human_pause('short')
             referer = f'https://chatgpt.com/checkout/{processor_entity}/{cs_id}'
             promo_body = {'checkout_session_id': cs_id, 'processor_entity': processor_entity, 'plan_name': checkout_body['plan_name'], 'price_interval': 'month', 'seat_quantity': 1, 'promo_campaign': {'promo_campaign_id': promo_campaign, 'is_coupon_from_query_param': False}}
@@ -894,18 +862,18 @@ def _run_job(
     from .upi_link_admin_service import finalize_upi_link_record
     from .portal_tools_service import sanitize_upi_extract_message
     from .rail_specs import UPI_SPEC
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     spec = (spec or UPI_SPEC).with_overrides(opts)
     promo_region = spec.resolve_promotion_region()
     promo_override = str(opts.get('promotion_proxy') or '').strip()
-    promo_proxy = resolve_upi_promotion_proxy(proxy, promotion_region=promo_region, override_proxy=promo_override, spec=spec) if promo_region else ''
+    promo_proxy = proxy_routing.resolve_upi_promotion_proxy(proxy, promotion_region=promo_region, override_proxy=promo_override, spec=spec) if promo_region else ''
     debug_ctx = {
         'rail_id': spec.rail_id,
         'checkout_region': spec.country,
         'promotion_region': promo_region or '',
         'provider_region': spec.country,
-        'proxy': _mask_proxy_summary(proxy_for_region(proxy, spec.country)),
-        'promotion_proxy': _mask_proxy_summary(promo_proxy),
+        'proxy': proxy_routing._mask_proxy_summary(proxy_routing.proxy_for_region(proxy, spec.country)),
+        'promotion_proxy': proxy_routing._mask_proxy_summary(promo_proxy),
         'tls_impersonate': f'chrome-{spec.country.lower()}',
         'human_delay': True,
     }
@@ -951,17 +919,17 @@ def start_rail_extract(
 ) -> dict[str, Any]:
     from .upi_link_admin_service import insert_upi_link_record
     from .rail_specs import get_spec
-    opts = _normalize_options(options)
+    opts = proxy_routing._normalize_options(options)
     base_spec = spec if spec is not None else get_spec(rail_id)
     effective_spec = base_spec.with_overrides(opts)
     raw_session = str(access_token or '').strip()
-    resolved_proxy = str(proxy or opts.get('proxy') or resolve_rail_proxy(effective_spec.rail_id, spec=effective_spec) or '').strip()
+    resolved_proxy = str(proxy or opts.get('proxy') or proxy_routing.resolve_rail_proxy(effective_spec.rail_id, spec=effective_spec) or '').strip()
     if not resolved_proxy:
         return {'success': False, 'error': f'proxy is required for {effective_spec.rail_id} extraction ({effective_spec.proxy_env_var or "PAYRAIL_PROXY"})'}
     token = resolve_upi_access_token(raw_session, resolved_proxy, region=effective_spec.country, spec=effective_spec)
     if not token:
         return {'success': False, 'error': 'Please paste a valid accessToken or session JSON'}
-    email = _jwt_email(token)
+    email = session_auth._jwt_email(token)
     promo_campaign = effective_spec.resolve_promo_campaign()
     promo_region = effective_spec.resolve_promotion_region()
     promo_override = str(opts.get('promotion_proxy') or '').strip()
@@ -976,7 +944,7 @@ def start_rail_extract(
             return {'success': False, 'error': str(exc)}
     job_id = uuid.uuid4().hex
     now = time.time()
-    promo_proxy_masked = _mask_proxy_summary(resolve_upi_promotion_proxy(resolved_proxy, promotion_region=promo_region, override_proxy=promo_override, spec=effective_spec)) if promo_region else ''
+    promo_proxy_masked = proxy_routing._mask_proxy_summary(proxy_routing.resolve_upi_promotion_proxy(resolved_proxy, promotion_region=promo_region, override_proxy=promo_override, spec=effective_spec)) if promo_region else ''
     insert_upi_link_record(
         job_id=job_id,
         rail_id=effective_spec.rail_id,
@@ -989,7 +957,7 @@ def start_rail_extract(
             'rail_id': effective_spec.rail_id,
             'checkout_region': effective_spec.country,
             'promotion_region': promo_region or '',
-            'proxy': _mask_proxy_summary(proxy_for_region(resolved_proxy, effective_spec.country)),
+            'proxy': proxy_routing._mask_proxy_summary(proxy_routing.proxy_for_region(resolved_proxy, effective_spec.country)),
             'promotion_proxy': promo_proxy_masked,
         }, ensure_ascii=False),
     )
