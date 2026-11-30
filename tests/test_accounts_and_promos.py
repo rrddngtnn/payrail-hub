@@ -1458,3 +1458,51 @@ def test_oai_sc_cookie_scoped_to_auth_openai_domains():
     assert did_domains == {"chatgpt.com", ".openai.com"}
     assert sc_domains == {"auth.openai.com", ".auth.openai.com"}
     assert "chatgpt.com" not in sc_domains
+
+
+def test_accounts_ui_exposes_create_fields_and_extract_handoff():
+    from pathlib import Path
+    from api_python.main import AccountCreateBody
+
+    tpl = Path(__file__).resolve().parents[1] / "api_python" / "templates" / "index.html"
+    html = tpl.read_text(encoding="utf-8")
+
+    for field_name in AccountCreateBody.model_fields:
+        assert f'name="{field_name}"' in html, f"missing input name={field_name}"
+        assert field_name in html, f"missing payload wiring for {field_name}"
+
+    assert "Send token to Extract" in html
+    assert "buildExtractSessionJson" in html
+    assert "accessToken" in html
+
+    body = AccountCreateBody(
+        email="ui-sync@example.com",
+        region="ID",
+        otp_mode="api",
+        otp_api_url="https://mailhook.example.com/otp",
+        otp_api_method="GET",
+        otp_provider="icloud_sidecar",
+        otp_query_params={"peek": "true"},
+        otp_keyword="OpenAI",
+        otp_wait_ms=12000,
+        excluded_otps=["111111", "222222"],
+        seen_message_ids=["msg-1", "msg-2"],
+        baseline_code="333333",
+        sender_contains="openai.com",
+        recipient_contains="ui-sync@example.com",
+        otp_validate_flow="email_otp_validate",
+        document_navigation_id="nav_ui_1",
+        cookie_stable_id="stable_ui",
+        cookie_obi="obi_ui",
+        cookie_rg_context="rg_ui",
+        cookie_iss_context="iss_ui",
+        cf_clearance="cf_c",
+        cf_bm="cf_b",
+        cfuvid="cf_u",
+        cflb="cf_l",
+    )
+    assert body.otp_wait_ms == 12000
+    assert body.otp_query_params == {"peek": "true"}
+    assert body.excluded_otps == ["111111", "222222"]
+    assert body.seen_message_ids == ["msg-1", "msg-2"]
+    assert body.cflb == "cf_l"

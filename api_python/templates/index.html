@@ -311,6 +311,30 @@
       margin-bottom: 16px;
     }
 
+    .field-span-all {
+      grid-column: 1 / -1;
+    }
+
+    .textarea-compact {
+      min-height: 72px;
+    }
+
+    .grid-group-title {
+      grid-column: 1 / -1;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--ink);
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      margin-top: 2px;
+    }
+
+    .grid-group-title:first-child {
+      padding-top: 0;
+      border-top: 0;
+      margin-top: 0;
+    }
+
     .otp-group {
       padding: 12px 0;
       margin-bottom: 16px;
@@ -1049,6 +1073,10 @@
                 <input id="accProxy" name="proxy" type="text" autocomplete="off" placeholder="Defaults to server proxy">
               </div>
               <div>
+                <label for="accRegion">Region (ISO-2)</label>
+                <input id="accRegion" name="region" type="text" maxlength="8" autocomplete="off" value="ID" placeholder="ID / VN / IN / US">
+              </div>
+              <div>
                 <label for="accOtpMode">OTP mode</label>
                 <select id="accOtpMode" name="otp_mode">
                   <option value="manual">Manual code</option>
@@ -1096,6 +1124,29 @@
                   <label for="accOtpApiKey">OTP API key</label>
                   <input id="accOtpApiKey" name="otp_api_key" type="password" autocomplete="off" placeholder="Optional Bearer key">
                 </div>
+                <div>
+                  <label for="accOtpProvider">OTP provider</label>
+                  <select id="accOtpProvider" name="otp_provider">
+                    <option value="generic">generic</option>
+                    <option value="icloud_sidecar">icloud_sidecar</option>
+                    <option value="icloud">icloud</option>
+                    <option value="icloud_url">icloud_url</option>
+                    <option value="remail">remail</option>
+                    <option value="mailosaur">mailosaur</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="accOtpKeyword">OTP keyword</label>
+                  <input id="accOtpKeyword" name="otp_keyword" type="text" autocomplete="off" placeholder="e.g. OpenAI">
+                </div>
+                <div>
+                  <label for="accOtpWaitMs">OTP wait (ms)</label>
+                  <input id="accOtpWaitMs" name="otp_wait_ms" type="number" min="0" max="60000" step="500" value="0" placeholder="0 – 60000">
+                </div>
+                <div class="field-span-all">
+                  <label for="accOtpQueryParams">OTP query params (JSON object)</label>
+                  <textarea id="accOtpQueryParams" name="otp_query_params" class="textarea-compact" autocomplete="off" spellcheck="false" placeholder='{"peek": "true"}'></textarea>
+                </div>
               </div>
             </div>
 
@@ -1123,6 +1174,87 @@
                 </div>
               </div>
             </div>
+
+            <details id="accAdvancedBox" class="overrides">
+              <summary>
+                <span>OTP filters, auth flow &amp; cookie seeds (exclusions, navigation ID, OpenAI &amp; CF cookies)</span>
+                <svg class="chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m4 6 4 4 4-4" />
+                </svg>
+              </summary>
+              <div class="override-grid">
+                <div class="grid-group-title">OTP filtering &amp; deduplication</div>
+                <div>
+                  <label for="accExcludedOtps">Excluded OTPs</label>
+                  <input id="accExcludedOtps" name="excluded_otps" type="text" autocomplete="off" placeholder="111111, 222222">
+                </div>
+                <div>
+                  <label for="accSeenMessageIds">Seen message IDs</label>
+                  <input id="accSeenMessageIds" name="seen_message_ids" type="text" autocomplete="off" placeholder="msg-1, msg-2">
+                </div>
+                <div>
+                  <label for="accBaselineCode">Baseline code</label>
+                  <input id="accBaselineCode" name="baseline_code" type="text" maxlength="16" autocomplete="off" placeholder="Prior 6-digit code">
+                </div>
+                <div>
+                  <label for="accSenderContains">Sender contains</label>
+                  <input id="accSenderContains" name="sender_contains" type="text" autocomplete="off" placeholder="openai.com">
+                </div>
+                <div>
+                  <label for="accRecipientContains">Recipient contains</label>
+                  <input id="accRecipientContains" name="recipient_contains" type="text" autocomplete="off" placeholder="user@example.com">
+                </div>
+
+                <div class="grid-group-title">Auth flow &amp; navigation</div>
+                <div>
+                  <label for="accOtpValidateFlow">OTP validate flow</label>
+                  <select id="accOtpValidateFlow" name="otp_validate_flow">
+                    <option value="authorize_continue">authorize_continue</option>
+                    <option value="email_otp_validate">email_otp_validate</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="accDocumentNavigationId">Document navigation ID</label>
+                  <input id="accDocumentNavigationId" name="document_navigation_id" type="text" autocomplete="off" spellcheck="false" placeholder="Optional navigation ID">
+                </div>
+
+                <div class="grid-group-title">Cookie seeds (OpenAI)</div>
+                <div>
+                  <label for="accCookieStableId">oaicom-stable-id</label>
+                  <input id="accCookieStableId" name="cookie_stable_id" type="text" autocomplete="off" spellcheck="false" placeholder="cookie_stable_id">
+                </div>
+                <div>
+                  <label for="accCookieObi">__obi</label>
+                  <input id="accCookieObi" name="cookie_obi" type="text" autocomplete="off" spellcheck="false" placeholder="cookie_obi">
+                </div>
+                <div>
+                  <label for="accCookieRgContext">rg_context</label>
+                  <input id="accCookieRgContext" name="cookie_rg_context" type="text" autocomplete="off" spellcheck="false" placeholder="cookie_rg_context">
+                </div>
+                <div>
+                  <label for="accCookieIssContext">iss_context</label>
+                  <input id="accCookieIssContext" name="cookie_iss_context" type="text" autocomplete="off" spellcheck="false" placeholder="cookie_iss_context">
+                </div>
+
+                <div class="grid-group-title">Cloudflare cookies</div>
+                <div>
+                  <label for="accCfClearance">cf_clearance</label>
+                  <input id="accCfClearance" name="cf_clearance" type="text" autocomplete="off" spellcheck="false" placeholder="cf_clearance">
+                </div>
+                <div>
+                  <label for="accCfBm">__cf_bm</label>
+                  <input id="accCfBm" name="cf_bm" type="text" autocomplete="off" spellcheck="false" placeholder="cf_bm">
+                </div>
+                <div>
+                  <label for="accCfuvid">_cfuvid</label>
+                  <input id="accCfuvid" name="cfuvid" type="text" autocomplete="off" spellcheck="false" placeholder="cfuvid">
+                </div>
+                <div>
+                  <label for="accCflb">__cflb</label>
+                  <input id="accCflb" name="cflb" type="text" autocomplete="off" spellcheck="false" placeholder="cflb">
+                </div>
+              </div>
+            </details>
 
             <div class="field">
               <div class="field-head">
@@ -1164,8 +1296,20 @@
               </div>
             </div>
             <div id="accTokenActions" class="token-actions" hidden>
-              <button id="accCopyTokenBtn" class="btn btn-secondary btn-sm" type="button">Copy token</button>
-              <button id="accSendExtractBtn" class="btn btn-primary btn-sm" type="button">Use in Extract</button>
+              <button id="accCopyTokenBtn" class="btn btn-secondary btn-sm" type="button">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.2" />
+                  <path d="M10.5 5.5V3.7A1.2 1.2 0 0 0 9.3 2.5H3.7a1.2 1.2 0 0 0-1.2 1.2v5.6a1.2 1.2 0 0 0 1.2 1.2h1.8" />
+                </svg>
+                Copy token
+              </button>
+              <button id="accSendExtractBtn" class="btn btn-primary btn-sm" type="button">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 8h10" />
+                  <path d="m9 4 4 4-4 4" />
+                </svg>
+                Send token to Extract
+              </button>
             </div>
           </div>
 
@@ -1775,6 +1919,8 @@
     };
 
     let lastAccountToken = '';
+    let lastAccountSessionToken = '';
+    let lastAccountEmail = '';
 
     function syncOtpModeFields() {
       const mode = ($('#accOtpMode')?.value || 'manual').toLowerCase();
@@ -1803,10 +1949,66 @@
       return `Masked (${token.length.toLocaleString('en-US')} chars)`;
     }
 
-    function updateAccountTokenState(token) {
+    function updateAccountTokenState(token, sessionToken = '', email = '') {
       lastAccountToken = token || '';
+      lastAccountSessionToken = token ? (sessionToken || '') : '';
+      lastAccountEmail = token ? (email || '') : '';
       $('#accTokenMeta').textContent = maskTokenLength(lastAccountToken);
       $('#accTokenActions').hidden = !lastAccountToken;
+    }
+
+    function parseListInput(raw, maxItems, label) {
+      const items = String(raw || '')
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (items.length > maxItems) {
+        throw new Error(`${label} supports at most ${maxItems} entries`);
+      }
+      return items;
+    }
+
+    function parseOtpQueryParams(raw) {
+      const text = String(raw || '').trim();
+      if (!text) return null;
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error('OTP query params must be valid JSON');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('OTP query params must be a JSON object');
+      }
+      const out = {};
+      Object.entries(parsed).forEach(([k, v]) => {
+        const key = String(k).trim();
+        if (!key || v === null || v === undefined) return;
+        if (typeof v === 'boolean') out[key] = v ? 'true' : 'false';
+        else if (typeof v === 'object') out[key] = JSON.stringify(v);
+        else out[key] = String(v);
+      });
+      if (Object.keys(out).length > 32) {
+        throw new Error('OTP query params supports at most 32 entries');
+      }
+      return out;
+    }
+
+    function buildExtractSessionJson(token, sessionToken = '', email = '') {
+      const trimmed = String(token || '').trim();
+      if (!trimmed) return '';
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.accessToken) {
+            return JSON.stringify(parsed, null, 2);
+          }
+        } catch {}
+      }
+      const payload = { accessToken: trimmed };
+      if (sessionToken) payload.sessionToken = sessionToken;
+      if (email) payload.user = { email };
+      return JSON.stringify(payload, null, 2);
     }
 
     function promoStateClass(item) {
@@ -1886,33 +2088,93 @@
       if (mode === 'manual' && !otp) {
         return toast('Enter the 6-digit OTP code for manual mode');
       }
+
+      let otpQueryParams = null;
+      let excludedOtps = [];
+      let seenMessageIds = [];
+      let otpWaitMs = 0;
+      let imapPort = 993;
+      let otpTimeout = 90;
+      try {
+        otpQueryParams = parseOtpQueryParams($('#accOtpQueryParams')?.value);
+        excludedOtps = parseListInput($('#accExcludedOtps')?.value, 32, 'Excluded OTPs');
+        seenMessageIds = parseListInput($('#accSeenMessageIds')?.value, 64, 'Seen message IDs');
+
+        const rawWaitMs = ($('#accOtpWaitMs')?.value || '').trim();
+        if (rawWaitMs !== '') {
+          otpWaitMs = Math.trunc(Number(rawWaitMs));
+          if (!Number.isFinite(otpWaitMs) || otpWaitMs < 0 || otpWaitMs > 60000) {
+            throw new Error('OTP wait (ms) must be between 0 and 60000');
+          }
+        }
+        const rawImapPort = ($('#accImapPort')?.value || '').trim();
+        if (rawImapPort !== '') {
+          imapPort = Math.trunc(Number(rawImapPort));
+          if (!Number.isFinite(imapPort) || imapPort < 1 || imapPort > 65535) {
+            throw new Error('IMAP port must be between 1 and 65535');
+          }
+        }
+        const rawTimeout = ($('#accOtpTimeout')?.value || '').trim();
+        if (rawTimeout !== '') {
+          otpTimeout = Number(rawTimeout);
+          if (!Number.isFinite(otpTimeout) || otpTimeout < 5 || otpTimeout > 600) {
+            throw new Error('OTP timeout must be between 5 and 600 seconds');
+          }
+        }
+      } catch (err) {
+        return toast(err.message);
+      }
+
       const payload = {
         email,
         password: $('#accPassword').value,
         proxy: $('#accProxy').value.trim(),
+        region: ($('#accRegion')?.value || '').trim().toUpperCase() || 'ID',
         otp_mode: mode,
         otp,
         otp_api_url: $('#accOtpApiUrl').value.trim(),
         otp_api_method: $('#accOtpApiMethod').value.trim() || 'POST',
         otp_api_key: $('#accOtpApiKey').value.trim(),
+        otp_provider: ($('#accOtpProvider')?.value || '').trim().toLowerCase() || 'generic',
+        otp_keyword: ($('#accOtpKeyword')?.value || '').trim(),
+        otp_wait_ms: otpWaitMs,
+        excluded_otps: excludedOtps,
+        seen_message_ids: seenMessageIds,
+        baseline_code: ($('#accBaselineCode')?.value || '').trim(),
+        sender_contains: ($('#accSenderContains')?.value || '').trim(),
+        recipient_contains: ($('#accRecipientContains')?.value || '').trim(),
+        otp_validate_flow: ($('#accOtpValidateFlow')?.value || '').trim() || 'authorize_continue',
+        document_navigation_id: ($('#accDocumentNavigationId')?.value || '').trim(),
+        cookie_stable_id: ($('#accCookieStableId')?.value || '').trim(),
+        cookie_obi: ($('#accCookieObi')?.value || '').trim(),
+        cookie_rg_context: ($('#accCookieRgContext')?.value || '').trim(),
+        cookie_iss_context: ($('#accCookieIssContext')?.value || '').trim(),
+        cf_clearance: ($('#accCfClearance')?.value || '').trim(),
+        cf_bm: ($('#accCfBm')?.value || '').trim(),
+        cfuvid: ($('#accCfuvid')?.value || '').trim(),
+        cflb: ($('#accCflb')?.value || '').trim(),
         imap_host: $('#accImapHost').value.trim(),
-        imap_port: Number($('#accImapPort').value || 993),
+        imap_port: imapPort,
         imap_user: $('#accImapUser').value.trim(),
         imap_password: $('#accImapPassword').value,
         imap_mailbox: $('#accImapMailbox').value.trim() || 'INBOX',
-        otp_timeout: Number($('#accOtpTimeout').value || 90),
+        otp_timeout: otpTimeout,
         name: $('#accName').value.trim(),
         birthdate: $('#accBirthdate').value.trim() || '1994-05-20',
       };
+      if (otpQueryParams !== null) {
+        payload.otp_query_params = otpQueryParams;
+      }
 
       const createBtn = $('#accCreateBtn');
       const promosBtn = $('#accPromosBtn');
       createBtn.disabled = true;
       promosBtn.disabled = true;
+      updateAccountTokenState('', '', '');
       $('#accSteps').replaceChildren();
       setAccStatus('warn', 'Registering…');
       $('#accEmailOut').textContent = email;
-      appendAccStep('info', 'register', `email=${email}; otp_mode=${mode}`);
+      appendAccStep('info', 'register', `email=${email}; otp_mode=${mode}; provider=${payload.otp_provider}`);
       try {
         const data = await api('/api/account/create', {
           method: 'POST',
@@ -1922,9 +2184,11 @@
           data.steps.forEach((s) => appendAccStep(s.status || 'info', s.name || '', s.detail || ''));
         }
         const tok = data.access_token || '';
-        updateAccountTokenState(tok);
+        const sessTok = data.session_token || '';
+        const resolvedEmail = data.email || email;
+        updateAccountTokenState(tok, sessTok, resolvedEmail);
         setAccStatus('ok', 'Created');
-        $('#accEmailOut').textContent = data.email || email;
+        $('#accEmailOut').textContent = resolvedEmail;
         appendAccStep('ok', 'account created', `token_len=${tok.length}`);
         toast('Account created');
       } catch (err) {
@@ -1955,7 +2219,7 @@
         });
         $('#accTokenMeta').textContent = maskTokenLength(token);
         if (explicitToken && !lastAccountToken) {
-          updateAccountTokenState(explicitToken);
+          updateAccountTokenState(explicitToken, '', data.email || '');
         }
         renderAccountPromos(data);
         if (data.success) {
@@ -1983,16 +2247,25 @@
 
     $('#accSendExtractBtn')?.addEventListener('click', () => {
       if (!lastAccountToken) return;
-      $('#session').value = lastAccountToken;
-      $('#charCount').textContent = `${lastAccountToken.length.toLocaleString('en-US')} chars`;
+      const sessionJson = buildExtractSessionJson(
+        lastAccountToken,
+        lastAccountSessionToken,
+        lastAccountEmail,
+      );
+      if (!sessionJson) return;
+      const sessionInput = $('#session');
+      sessionInput.value = sessionJson;
+      $('#charCount').textContent = `${sessionJson.length.toLocaleString('en-US')} chars`;
+      $('#precheckOut').hidden = true;
       document.querySelector('.tab[data-tab="extract"]')?.click();
-      toast('Token loaded into Extract');
+      sessionInput.focus();
+      toast('Token sent to Extract; review proxy and promo overrides');
     });
 
     $('#accClearBtn')?.addEventListener('click', () => {
       $('#accountForm')?.reset();
       syncOtpModeFields();
-      updateAccountTokenState('');
+      updateAccountTokenState('', '', '');
       $('#accSteps').replaceChildren();
       setAccStatus('warn', 'Idle');
       $('#accEmailOut').textContent = '—';
