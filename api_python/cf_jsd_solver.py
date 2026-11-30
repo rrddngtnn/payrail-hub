@@ -966,3 +966,103 @@ def process_ship_result(
         allowed_cookie_names=allowed_cookie_names,
         replay=replay,
     )
+
+
+def run_local_sandbox_with_ledger(
+    cf_params: dict[str, Any] | None,
+    *,
+    target_url: str = "",
+    session: Any = None,
+    main_js: str = "",
+    main_js_source: str = "",
+    main_js_url: str = "",
+    sandbox_script: str = "",
+    node_bin: str = "",
+    timeout: float | None = None,
+    user_agent: str = "",
+    headers: dict[str, str] | None = None,
+    proxies: dict[str, str] | None = None,
+    now: float | None = None,
+    max_age_sec: float = DEFAULT_MAX_AGE_SECONDS,
+    check_freshness: bool = True,
+    force: bool = False,
+    process_ledger_enabled: bool = False,
+    replay: bool = False,
+    ship_path: str | Path | None = None,
+    base_url: str = "",
+    extra_headers: Mapping[str, Any] | None = None,
+    allowed_cookie_names: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Invoke the local sandbox and optionally process its ship ledger.
+
+    Both ledger processing and replay are opt-in and disabled by default.
+    Merges sandbox and ledger outputs into a JSON-serializable dict.
+    """
+    sandbox_res = invoke_jsd_sandbox(
+        cf_params,
+        target_url=target_url,
+        session=session,
+        main_js=main_js,
+        main_js_source=main_js_source,
+        main_js_url=main_js_url,
+        sandbox_script=sandbox_script,
+        node_bin=node_bin,
+        timeout=timeout,
+        user_agent=user_agent,
+        headers=headers,
+        proxies=proxies,
+        now=now,
+        max_age_sec=max_age_sec,
+        check_freshness=check_freshness,
+        force=force,
+    )
+
+    merged: dict[str, Any] = dict(sandbox_res)
+    empty_ledger: dict[str, Any] = {"records": [], "replayed": 0, "cookies": {}}
+    merged["ledger_processed"] = False
+    merged["ledger"] = dict(empty_ledger)
+    merged["records"] = []
+    merged["replayed"] = 0
+    merged["cookies"] = {}
+
+    if not sandbox_res.get("ok") or not (process_ledger_enabled or replay):
+        return merged
+
+    if ship_path is not None:
+        ledger_res = process_ship_result(
+            ship_path,
+            session=session,
+            base_url=base_url,
+            extra_headers=extra_headers,
+            allowed_cookie_names=allowed_cookie_names,
+            replay=bool(replay),
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="payrail-ledger-") as tmp_str:
+            tmp_ship = Path(tmp_str) / "ship.json"
+            tmp_ship.write_text(
+                json.dumps(list(sandbox_res.get("ship") or []), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            ledger_res = process_ship_result(
+                tmp_ship,
+                session=session,
+                base_url=base_url,
+                extra_headers=extra_headers,
+                allowed_cookie_names=allowed_cookie_names,
+                replay=bool(replay),
+            )
+
+    records = list(ledger_res.get("records") or [])
+    replayed = int(ledger_res.get("replayed") or 0)
+    cookies = dict(ledger_res.get("cookies") or {})
+    merged["ledger_processed"] = True
+    merged["ledger"] = {
+        "records": records,
+        "replayed": replayed,
+        "cookies": cookies,
+    }
+    merged["records"] = list(records)
+    merged["replayed"] = replayed
+    merged["cookies"] = dict(cookies)
+    return merged

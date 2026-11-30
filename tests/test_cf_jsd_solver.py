@@ -594,3 +594,113 @@ def test_process_ship_result_delegates_and_defaults_replay_false(tmp_path, monke
     assert res_replay["replayed"] == 2
     assert len(session.calls) == 2
     assert res_replay["cookies"] == {"alpha": "1"}
+
+
+def test_run_local_sandbox_with_ledger_mocked(tmp_path, monkeypatch):
+    sandbox_calls: list[dict] = []
+    ledger_calls: list[dict] = []
+
+    def _fake_invoke_jsd_sandbox(cf_params, **kwargs):
+        sandbox_calls.append({"cf_params": cf_params, **kwargs})
+        return {
+            "ok": True,
+            "enabled": True,
+            "skipped": False,
+            "reason": "ship",
+            "url": kwargs.get("target_url", ""),
+            "ship": [
+                {"m": "POST", "u": "/v1/item", "h": {}, "b": "abc", "at": 1},
+            ],
+            "ship_count": 1,
+        }
+
+    def _fake_process_ship_result(
+        ship_path,
+        session=None,
+        base_url="",
+        extra_headers=None,
+        allowed_cookie_names=None,
+        replay=False,
+    ):
+        payload = json.loads(Path(ship_path).read_text(encoding="utf-8"))
+        ledger_calls.append(
+            {
+                "ship_path": Path(ship_path),
+                "payload": payload,
+                "session": session,
+                "base_url": base_url,
+                "extra_headers": extra_headers,
+                "allowed_cookie_names": allowed_cookie_names,
+                "replay": replay,
+            }
+        )
+        return {
+            "records": [{"m": "POST", "u": f"{base_url}/v1/item", "h": dict(extra_headers or {}), "b": "abc", "at": 1}],
+            "replayed": 1 if replay else 0,
+            "cookies": {"tok": "val"} if replay else {},
+        }
+
+    monkeypatch.setattr(cf_jsd_solver, "invoke_jsd_sandbox", _fake_invoke_jsd_sandbox)
+    monkeypatch.setattr(cf_jsd_solver, "process_ship_result", _fake_process_ship_result)
+
+    # 1. Defaults: ledger processing and replay stay off.
+    res_default = cf_jsd_solver.run_local_sandbox_with_ledger(
+        {"r": "r1", "t": "1764460950"},
+        target_url="https://example.test/page",
+    )
+    assert len(sandbox_calls) == 1
+    assert ledger_calls == []
+    assert res_default["ok"] is True
+    assert res_default["ship_count"] == 1
+    assert res_default["ledger_processed"] is False
+    assert res_default["ledger"] == {"records": [], "replayed": 0, "cookies": {}}
+    assert res_default["records"] == []
+    assert res_default["replayed"] == 0
+    assert res_default["cookies"] == {}
+    assert json.loads(json.dumps(res_default)) == res_default
+
+    # 2. Opt-in ledger processing keeps replay=False by default and merges output.
+    res_ledger = cf_jsd_solver.run_local_sandbox_with_ledger(
+        {"r": "r2", "t": "1764460950"},
+        target_url="https://example.test/page",
+        process_ledger_enabled=True,
+        base_url="https://example.test",
+        extra_headers={"X-Test": "1"},
+        allowed_cookie_names=["tok"],
+    )
+    assert len(ledger_calls) == 1
+    assert ledger_calls[0]["replay"] is False
+    assert ledger_calls[0]["base_url"] == "https://example.test"
+    assert ledger_calls[0]["extra_headers"] == {"X-Test": "1"}
+    assert ledger_calls[0]["allowed_cookie_names"] == ["tok"]
+    assert ledger_calls[0]["payload"] == [{"m": "POST", "u": "/v1/item", "h": {}, "b": "abc", "at": 1}]
+    assert res_ledger["ledger_processed"] is True
+    assert res_ledger["replayed"] == 0
+    assert res_ledger["cookies"] == {}
+    assert res_ledger["records"] == [
+        {"m": "POST", "u": "https://example.test/v1/item", "h": {"X-Test": "1"}, "b": "abc", "at": 1}
+    ]
+    assert res_ledger["ledger"]["records"] == res_ledger["records"]
+    assert json.loads(json.dumps(res_ledger)) == res_ledger
+
+    # 3. Explicit replay=True with caller ship_path and fake session merges replayed count and cookies.
+    explicit_ship = tmp_path / "explicit.json"
+    explicit_ship.write_text(json.dumps([{"m": "POST", "u": "/v1/item"}]), encoding="utf-8")
+    fake_session = object()
+    res_replay = cf_jsd_solver.run_local_sandbox_with_ledger(
+        {"r": "r3", "t": "1764460950"},
+        session=fake_session,
+        ship_path=explicit_ship,
+        base_url="https://example.test",
+        allowed_cookie_names=["tok"],
+        replay=True,
+    )
+    assert len(ledger_calls) == 2
+    assert ledger_calls[1]["ship_path"] == explicit_ship
+    assert ledger_calls[1]["session"] is fake_session
+    assert ledger_calls[1]["replay"] is True
+    assert res_replay["ledger_processed"] is True
+    assert res_replay["replayed"] == 1
+    assert res_replay["cookies"] == {"tok": "val"}
+    assert res_replay["ledger"]["cookies"] == {"tok": "val"}
+    assert json.loads(json.dumps(res_replay)) == res_replay
