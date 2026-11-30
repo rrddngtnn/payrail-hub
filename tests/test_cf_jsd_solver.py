@@ -271,6 +271,8 @@ def test_env_config_resolvers(monkeypatch):
     monkeypatch.delenv("PAYRAIL_CF_JSD_SANDBOX_SCRIPT", raising=False)
     default_script = cf_jsd_solver.resolve_sandbox_script_path()
     assert default_script.name == cf_jsd_solver.DEFAULT_SANDBOX_SCRIPT_NAME
+    assert default_script.is_file()
+    assert default_script.with_name("example_vm_capture.mjs").is_file()
     monkeypatch.setenv("PAYRAIL_CF_JSD_SANDBOX_SCRIPT", "/opt/custom/sandbox.mjs")
     assert cf_jsd_solver.resolve_sandbox_script_path() == Path("/opt/custom/sandbox.mjs")
 
