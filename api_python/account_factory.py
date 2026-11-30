@@ -16,7 +16,7 @@ import string
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timezone
 from email import policy
 from email.parser import BytesParser
@@ -122,6 +122,11 @@ class MailConfig:
     imap_mailbox: str = "INBOX"
     timeout: float = 90.0
     provider_options: dict[str, Any] = field(default_factory=dict)
+    providers: tuple[str, ...] = ()
+    provider_options_by_provider: dict[str, dict[str, Any]] = field(default_factory=dict)
+    resend_path: str = ""
+    resend_method: str = "POST"
+    resend_body_template: dict[str, Any] | str | None = None
 
 
 @dataclass(frozen=True)
@@ -476,8 +481,64 @@ def _otp_filters(config: MailConfig) -> dict[str, Any]:
     }
 
 
+def _resolve_mail_providers(config: MailConfig) -> tuple[str, ...]:
+    """Return the ordered, deduplicated list of mail providers configured for API mode."""
+    if (config.mode or "manual").strip().lower() != "api":
+        return ()
+    raw_list = [str(p or "").strip().lower() for p in (config.providers or ()) if str(p or "").strip()]
+    if raw_list:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for name in raw_list:
+            if name not in seen:
+                seen.add(name)
+                ordered.append(name)
+        return tuple(ordered)
+    single = str(config.api_provider or "generic").strip().lower() or "generic"
+    return (single,)
+
+
+def _provider_specific_options(config: MailConfig, provider: str) -> dict[str, Any]:
+    """Merge shared ``provider_options`` with per-provider overrides for ``provider``."""
+    target = str(provider or "").strip().lower()
+    merged: dict[str, Any] = dict(config.provider_options or {})
+    by_provider = config.provider_options_by_provider or {}
+    if isinstance(by_provider, Mapping) and target:
+        for key, val in by_provider.items():
+            if str(key or "").strip().lower() == target and isinstance(val, Mapping):
+                merged.update(dict(val))
+    return merged
+
+
+def _mail_config_for_provider(config: MailConfig, provider: str) -> MailConfig:
+    """Build a single-provider ``MailConfig`` with per-provider option overrides applied."""
+    target = str(provider or "").strip().lower() or "generic"
+    merged = _provider_specific_options(config, target)
+    updates: dict[str, Any] = {
+        "api_provider": target,
+        "provider_options": merged,
+        "providers": (),
+        "provider_options_by_provider": {},
+    }
+    if merged.get("api_url"):
+        updates["api_url"] = str(merged["api_url"]).strip()
+    if merged.get("api_method"):
+        updates["api_method"] = str(merged["api_method"]).strip().upper()
+    if merged.get("api_key"):
+        updates["api_key"] = str(merged["api_key"]).strip()
+    if merged.get("timeout") not in (None, ""):
+        updates["timeout"] = float(merged["timeout"])
+    if merged.get("resend_path"):
+        updates["resend_path"] = str(merged["resend_path"]).strip()
+    if merged.get("resend_method"):
+        updates["resend_method"] = str(merged["resend_method"]).strip().upper()
+    if "resend_body_template" in merged and merged["resend_body_template"] is not None:
+        updates["resend_body_template"] = merged["resend_body_template"]
+    return replace(config, **updates)
+
+
 def _adapter_options(config: MailConfig) -> dict[str, Any]:
-    opts: dict[str, Any] = dict(config.provider_options or {})
+    opts: dict[str, Any] = _provider_specific_options(config, config.api_provider)
     if config.api_url and not opts.get("api_base"):
         opts["api_base"] = config.api_url
     if config.api_key and not opts.get("api_key"):
@@ -1578,6 +1639,108 @@ def _follow_auth_continue(
     return resolved_url, new_nav
 
 
+def _render_resend_body(
+    template: Any,
+    *,
+    email: str,
+    provider: str = "",
+) -> Any:
+    """Render an optional resend request body template with ``{email}`` and ``{provider}``."""
+    if template is None:
+        return None
+    if isinstance(template, str):
+        rendered = template.replace("{email}", email).replace("{provider}", provider)
+        stripped = rendered.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        return rendered
+    if isinstance(template, Mapping):
+        return {
+            str(k): _render_resend_body(v, email=email, provider=provider)
+            for k, v in template.items()
+        }
+    if isinstance(template, (list, tuple)):
+        return [_render_resend_body(item, email=email, provider=provider) for item in template]
+    return template
+
+
+def resend_otp(
+    auth_session: Any,
+    mail_config: MailConfig,
+    *,
+    email: str,
+    auth_base: dict[str, str],
+    navigation_id: str,
+    proof_fn: Callable[[str, str, bool], dict[str, Any]],
+    otp_send_context: Mapping[str, Any] | None = None,
+    proxies: dict[str, str] | None = None,
+    provider: str = "",
+    timeout: float = 25.0,
+) -> Any:
+    """Opt-in OTP resend request using the same proof/header context as the OTP-send step.
+
+    Disabled by default: returns ``None`` without making any HTTP request when
+    ``mail_config.resend_path`` is empty.
+    """
+    raw_path = str(mail_config.resend_path or "").strip()
+    if not raw_path:
+        return None
+    url = raw_path if raw_path.startswith(("http://", "https://")) else urljoin(f"{AUTH_ORIGIN}/", raw_path.lstrip("/"))
+    method = str(mail_config.resend_method or "POST").strip().upper() or "POST"
+    ctx_info = otp_send_context or {}
+    page_url = str(ctx_info.get("page_url") or f"{AUTH_ORIGIN}/email-verification")
+    proof_flow = str(ctx_info.get("flow") or "authorize_continue")
+    include_so = bool(ctx_info.get("include_so", False))
+
+    resend_base = dict(auth_base)
+    resend_base["referer"] = page_url
+    proof_ctx = proof_fn(proof_flow, page_url, include_so)
+    call_headers = _auth_call_headers(resend_base, navigation_id)
+    call_headers.update((proof_ctx or {}).get("headers") or {})
+
+    rendered = _render_resend_body(
+        mail_config.resend_body_template,
+        email=email,
+        provider=str(provider or mail_config.api_provider or ""),
+    )
+    if method == "GET":
+        return auth_session.get(url, headers=call_headers, proxies=proxies, timeout=timeout)
+
+    if rendered is None or (isinstance(rendered, str) and rendered == ""):
+        for key in list(call_headers):
+            low = key.lower()
+            if low == "content-type" or (not include_so and low == "openai-sentinel-so-token"):
+                call_headers.pop(key, None)
+        if method == "POST":
+            return auth_session.post(url, headers=call_headers, data=b"", proxies=proxies, timeout=timeout)
+    elif isinstance(rendered, (dict, list)):
+        if method == "POST":
+            return auth_session.post(url, headers=call_headers, json=rendered, proxies=proxies, timeout=timeout)
+    else:
+        payload_bytes = rendered.encode("utf-8") if isinstance(rendered, str) else rendered
+        if method == "POST":
+            return auth_session.post(url, headers=call_headers, data=payload_bytes, proxies=proxies, timeout=timeout)
+
+    method_fn = getattr(auth_session, method.lower(), None)
+    if callable(method_fn):
+        if isinstance(rendered, (dict, list)):
+            return method_fn(url, headers=call_headers, json=rendered, proxies=proxies, timeout=timeout)
+        payload = b"" if rendered is None else (rendered.encode("utf-8") if isinstance(rendered, str) else rendered)
+        return method_fn(url, headers=call_headers, data=payload, proxies=proxies, timeout=timeout)
+    req_fn = getattr(auth_session, "request", None)
+    if callable(req_fn):
+        if isinstance(rendered, (dict, list)):
+            return req_fn(method, url, headers=call_headers, json=rendered, proxies=proxies, timeout=timeout)
+        payload = b"" if rendered is None else (rendered.encode("utf-8") if isinstance(rendered, str) else rendered)
+        return req_fn(method, url, headers=call_headers, data=payload, proxies=proxies, timeout=timeout)
+    raise ValueError(f"Unsupported resend HTTP method: {method}")
+
+
 def register_account(config: RegistrationConfig, *, step: Callable | None = None) -> dict[str, Any]:
     from curl_cffi import requests as curl_requests
 
@@ -1585,271 +1748,350 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         if step:
             step(name, status, detail)
 
-    email = str(config.email or "").strip()
-    mailbox_handle = provision_mailbox_if_needed(config.mail, email)
-    if mailbox_handle is not None:
-        if mailbox_handle.email:
-            email = mailbox_handle.email.strip()
-        emit("mailbox provisioned", "ok", f"provider={mailbox_handle.provider}")
-    if "@" not in email:
-        raise ValueError("valid email is required")
+    mode = (config.mail.mode or "manual").strip().lower()
+    if mode == "api":
+        provider_list = _resolve_mail_providers(config.mail)
+        attempts: list[tuple[str, MailConfig]] = [
+            (prov, _mail_config_for_provider(config.mail, prov)) for prov in provider_list
+        ]
+    else:
+        attempts = [("", config.mail)]
+
+    last_error: Exception | None = None
     proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
-    device_id = str(uuid.uuid4())
-    session = curl_requests.Session(impersonate="chrome131")
-    auth_forwarder: NodeForwarder | None = None
-    auth_session: Any = session
-    if _is_node_forward_auth_enabled():
-        auth_forwarder = _create_auth_forwarder(config.proxy)
-        auth_session = _AuthForwardingSession(session, auth_forwarder)
     accept_language, browser_locale = _region_locale_defaults(config.region)
-    user_agent = session.headers.get("User-Agent") or "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"
-    base_headers = {
-        "accept": "application/json, text/plain, */*",
-        "accept-language": accept_language,
-        "origin": CHATGPT_ORIGIN,
-        "referer": f"{CHATGPT_ORIGIN}/auth/login",
-        "user-agent": user_agent,
-        **_sec_ch_ua_headers(user_agent),
-    }
 
-    try:
-        _seed_cookies(session, config, device_id)
-        emit("warmup", "ok", f"email={email.split('@')[0]}***")
-        session.get(
-            f"{CHATGPT_ORIGIN}/auth/login",
-            headers=_chatgpt_navigation_headers(base_headers),
-            proxies=proxies, timeout=20,
-        )
-        csrf_resp = session.get(
-            f"{CHATGPT_ORIGIN}/api/auth/csrf",
-            headers=_chatgpt_api_headers(base_headers, "/api/auth/csrf", device_id=device_id),
-            proxies=proxies, timeout=20,
-        )
-        csrf = str((csrf_resp.json() or {}).get("csrfToken") or "").strip()
-        if not csrf:
-            raise RuntimeError("csrf token missing")
+    for idx, (provider_name, attempt_mail) in enumerate(attempts):
+        has_next = idx + 1 < len(attempts)
+        email = str(config.email or "").strip()
+        try:
+            mailbox_handle = provision_mailbox_if_needed(attempt_mail, email)
+        except Exception as exc:
+            if has_next:
+                last_error = exc
+                emit("mailbox fallback", "warn", f"provider={provider_name}; provision failed: {str(exc)[:120]}")
+                continue
+            raise
+        if mailbox_handle is not None:
+            if mailbox_handle.email:
+                email = mailbox_handle.email.strip()
+            emit("mailbox provisioned", "ok", f"provider={mailbox_handle.provider}")
+        if "@" not in email:
+            if has_next:
+                last_error = ValueError(f"valid email is required (provider={provider_name})")
+                emit("mailbox fallback", "warn", f"provider={provider_name}; missing valid email")
+                continue
+            raise ValueError("valid email is required")
 
-        signin_headers = _chatgpt_api_headers(base_headers, "/api/auth/signin/openai", device_id=device_id)
-        signin_headers["content-type"] = "application/x-www-form-urlencoded"
-        signin_body = urlencode({
-            "csrfToken": csrf,
-            "callbackUrl": f"{CHATGPT_ORIGIN}/",
-            "json": "true",
-        })
-        signin = session.post(
-            f"{CHATGPT_ORIGIN}/api/auth/signin/openai",
-            headers=signin_headers,
-            data=signin_body,
-            proxies=proxies, timeout=25, allow_redirects=False,
-        )
-        auth_url = ""
-        if signin.status_code in (301, 302, 303, 307, 308):
-            auth_url = str(signin.headers.get("Location") or "").strip()
-        if not auth_url:
-            try:
-                auth_url = str((signin.json() or {}).get("url") or "").strip()
-            except Exception:
-                pass
-        if not auth_url:
-            raise RuntimeError(f"signin did not return authorize URL: HTTP {signin.status_code}")
+        device_id = str(uuid.uuid4())
+        session = curl_requests.Session(impersonate="chrome131")
+        auth_forwarder: NodeForwarder | None = None
+        auth_session: Any = session
+        if _is_node_forward_auth_enabled():
+            auth_forwarder = _create_auth_forwarder(config.proxy)
+            auth_session = _AuthForwardingSession(session, auth_forwarder)
+        user_agent = session.headers.get("User-Agent") or "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"
+        base_headers = {
+            "accept": "application/json, text/plain, */*",
+            "accept-language": accept_language,
+            "origin": CHATGPT_ORIGIN,
+            "referer": f"{CHATGPT_ORIGIN}/auth/login",
+            "user-agent": user_agent,
+            **_sec_ch_ua_headers(user_agent),
+        }
 
-        authorize_url, local_pkce_verifier = _build_authorize_url(auth_url, email=email, is_nextauth=True)
-        authorize_headers = _auth_navigation_headers(base_headers, f"{CHATGPT_ORIGIN}/")
-        auth_resp = auth_session.get(authorize_url, headers=authorize_headers, proxies=proxies, timeout=30, allow_redirects=True)
-        final_url = str(getattr(auth_resp, "url", None) or authorize_url)
-        lane = _detect_auth_lane(final_url)
-        emit("authorize landing", "ok", f"lane={lane}; final_url={_sanitize_url_for_diag(final_url)}")
-
-        navigation_id = _navigation_id_from_html(getattr(auth_resp, "text", ""), config.document_navigation_id)
-        auth_base = _auth_navigation_headers(base_headers, final_url if urlparse(final_url).hostname == "auth.openai.com" else f"{AUTH_ORIGIN}/")
-        auth_base["origin"] = AUTH_ORIGIN
-
-        password_used = ""
-        otp_issued_at = time.time()
-
-        def _proof(flow: str, page_url: str, include_so: bool = False) -> dict[str, Any]:
-            ctx = _sentinel_context(
-                session, device_id, flow, config.proxy,
-                user_agent=base_headers["user-agent"],
-                language=browser_locale,
-                accept_language=base_headers["accept-language"],
-                page_url=page_url, include_so_token=include_so,
+        try:
+            _seed_cookies(session, config, device_id)
+            emit("warmup", "ok", f"email={email.split('@')[0]}***")
+            session.get(
+                f"{CHATGPT_ORIGIN}/auth/login",
+                headers=_chatgpt_navigation_headers(base_headers),
+                proxies=proxies, timeout=20,
             )
-            _update_oai_sc_cookie(session, ctx.get("oai_sc", ""))
-            return ctx
+            csrf_resp = session.get(
+                f"{CHATGPT_ORIGIN}/api/auth/csrf",
+                headers=_chatgpt_api_headers(base_headers, "/api/auth/csrf", device_id=device_id),
+                proxies=proxies, timeout=20,
+            )
+            csrf = str((csrf_resp.json() or {}).get("csrfToken") or "").strip()
+            if not csrf:
+                raise RuntimeError("csrf token missing")
 
-        if lane == "unknown":
-            cont_page_url = final_url if urlparse(final_url).hostname == "auth.openai.com" else f"{AUTH_ORIGIN}/log-in-or-create-account"
-            auth_base["referer"] = cont_page_url
-            ctx = _proof("authorize_continue", cont_page_url, True)
+            signin_headers = _chatgpt_api_headers(base_headers, "/api/auth/signin/openai", device_id=device_id)
+            signin_headers["content-type"] = "application/x-www-form-urlencoded"
+            signin_body = urlencode({
+                "csrfToken": csrf,
+                "callbackUrl": f"{CHATGPT_ORIGIN}/",
+                "json": "true",
+            })
+            signin = session.post(
+                f"{CHATGPT_ORIGIN}/api/auth/signin/openai",
+                headers=signin_headers,
+                data=signin_body,
+                proxies=proxies, timeout=25, allow_redirects=False,
+            )
+            auth_url = ""
+            if signin.status_code in (301, 302, 303, 307, 308):
+                auth_url = str(signin.headers.get("Location") or "").strip()
+            if not auth_url:
+                try:
+                    auth_url = str((signin.json() or {}).get("url") or "").strip()
+                except Exception:
+                    pass
+            if not auth_url:
+                raise RuntimeError(f"signin did not return authorize URL: HTTP {signin.status_code}")
+
+            authorize_url, local_pkce_verifier = _build_authorize_url(auth_url, email=email, is_nextauth=True)
+            authorize_headers = _auth_navigation_headers(base_headers, f"{CHATGPT_ORIGIN}/")
+            auth_resp = auth_session.get(authorize_url, headers=authorize_headers, proxies=proxies, timeout=30, allow_redirects=True)
+            final_url = str(getattr(auth_resp, "url", None) or authorize_url)
+            lane = _detect_auth_lane(final_url)
+            emit("authorize landing", "ok", f"lane={lane}; final_url={_sanitize_url_for_diag(final_url)}")
+
+            navigation_id = _navigation_id_from_html(getattr(auth_resp, "text", ""), config.document_navigation_id)
+            auth_base = _auth_navigation_headers(base_headers, final_url if urlparse(final_url).hostname == "auth.openai.com" else f"{AUTH_ORIGIN}/")
+            auth_base["origin"] = AUTH_ORIGIN
+
+            password_used = ""
+            otp_issued_at = time.time()
+            otp_send_context: dict[str, Any] = {
+                "flow": "authorize_continue",
+                "page_url": f"{AUTH_ORIGIN}/email-verification",
+                "include_so": False,
+            }
+
+            def _proof(flow: str, page_url: str, include_so: bool = False) -> dict[str, Any]:
+                ctx = _sentinel_context(
+                    session, device_id, flow, config.proxy,
+                    user_agent=base_headers["user-agent"],
+                    language=browser_locale,
+                    accept_language=base_headers["accept-language"],
+                    page_url=page_url, include_so_token=include_so,
+                )
+                _update_oai_sc_cookie(session, ctx.get("oai_sc", ""))
+                return ctx
+
+            if lane == "unknown":
+                cont_page_url = final_url if urlparse(final_url).hostname == "auth.openai.com" else f"{AUTH_ORIGIN}/log-in-or-create-account"
+                auth_base["referer"] = cont_page_url
+                ctx = _proof("authorize_continue", cont_page_url, True)
+                call_headers = _auth_call_headers(auth_base, navigation_id)
+                call_headers.update(ctx["headers"])
+                cont_resp = auth_session.post(
+                    f"{AUTH_ORIGIN}/api/accounts/authorize/continue",
+                    headers=call_headers,
+                    json={"username": {"kind": "email", "value": email}},
+                    proxies=proxies, timeout=30,
+                )
+                if cont_resp.status_code not in (200, 302):
+                    raise RuntimeError(f"authorize/continue failed: HTTP {cont_resp.status_code} {str(getattr(cont_resp, 'text', ''))[:180]}")
+                cont_url = _extract_continue_url(cont_resp)
+                cont_page_type = _extract_page_type(cont_resp)
+                lane = _detect_auth_lane(cont_url, cont_page_type)
+                if cont_url:
+                    final_url = cont_url
+                emit("authorize continue", "ok", f"lane={lane}")
+
+            if lane == "existing_account":
+                raise RuntimeError(f"existing account login lane detected: {final_url}")
+
+            emit("authorize", "ok", f"step={'password' if lane == 'password_signup' else 'otp'}")
+
+            def _run_password_signup_lane() -> tuple[str, float]:
+                nonlocal navigation_id, otp_send_context
+                pw = str(config.password or "").strip() or _gen_password()
+                pw_page_url = f"{AUTH_ORIGIN}/create-account/password"
+                auth_base["referer"] = pw_page_url
+                ctx = _proof("username_password_create", pw_page_url, True)
+                call_headers = _auth_call_headers(auth_base, navigation_id)
+                call_headers.update(ctx["headers"])
+                reg = auth_session.post(
+                    f"{AUTH_ORIGIN}/api/accounts/user/register",
+                    headers=call_headers,
+                    json={"password": pw, "username": email},
+                    proxies=proxies, timeout=30,
+                )
+                if reg.status_code not in (200, 302):
+                    raise RuntimeError(f"user/register failed: HTTP {reg.status_code} {reg.text[:180]}")
+                emit("user register", "ok", "password flow")
+
+                reg_continue = _extract_continue_url(reg)
+                if reg_continue:
+                    _, navigation_id = _follow_auth_continue(
+                        auth_session, reg_continue, base_headers=base_headers,
+                        referer=pw_page_url, proxies=proxies,
+                        navigation_id=navigation_id, override_nav_id=config.document_navigation_id,
+                    )
+
+                otp_page_url = f"{AUTH_ORIGIN}/email-verification"
+                auth_base["referer"] = otp_page_url
+                otp_send_context = {
+                    "flow": "authorize_continue",
+                    "page_url": otp_page_url,
+                    "include_so": True,
+                }
+                ctx = _proof("authorize_continue", otp_page_url, True)
+                call_headers = _auth_call_headers(auth_base, navigation_id)
+                call_headers.update(ctx["headers"])
+                issued_at = time.time()
+                otp_send = auth_session.get(
+                    f"{AUTH_ORIGIN}/api/accounts/email-otp/send",
+                    headers=call_headers, proxies=proxies, timeout=20,
+                )
+                if not _ok_send_status(getattr(otp_send, "status_code", 0)):
+                    raise RuntimeError(f"email-otp/send failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
+                return pw, issued_at
+
+            if lane == "password_signup":
+                password_used, otp_issued_at = _run_password_signup_lane()
+            else:
+                otp_page_url = f"{AUTH_ORIGIN}/email-verification"
+                auth_base["referer"] = otp_page_url
+                otp_send_context = {
+                    "flow": "authorize_continue",
+                    "page_url": otp_page_url,
+                    "include_so": False,
+                }
+                ctx = _proof("authorize_continue", otp_page_url, False)
+                call_headers = _auth_call_headers(auth_base, navigation_id)
+                call_headers.update(ctx["headers"])
+                for k in list(call_headers):
+                    if k.lower() in ("content-type", "openai-sentinel-so-token"):
+                        call_headers.pop(k, None)
+                otp_issued_at = time.time()
+                otp_send = auth_session.post(
+                    f"{AUTH_ORIGIN}/api/accounts/passwordless/send-otp",
+                    headers=call_headers, data=b"", proxies=proxies, timeout=25,
+                )
+                if not _ok_send_status(getattr(otp_send, "status_code", 0)):
+                    if _is_passwordless_disabled_response(otp_send):
+                        emit("passwordless fallback", "warn", "passwordless_disabled -> password signup lane")
+                        password_used, otp_issued_at = _run_password_signup_lane()
+                    else:
+                        raise RuntimeError(f"passwordless/send-otp failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
+
+            if mailbox_handle is not None:
+                code = wait_for_otp(attempt_mail, email, since_ts=otp_issued_at, step=step, handle=mailbox_handle)
+            else:
+                code = wait_for_otp(attempt_mail, email, since_ts=otp_issued_at, step=step)
+
+            if not code and str(attempt_mail.resend_path or "").strip():
+                try:
+                    resend_resp = resend_otp(
+                        auth_session,
+                        attempt_mail,
+                        email=email,
+                        auth_base=auth_base,
+                        navigation_id=navigation_id,
+                        proof_fn=_proof,
+                        otp_send_context=otp_send_context,
+                        proxies=proxies,
+                        provider=provider_name or attempt_mail.api_provider,
+                    )
+                    if resend_resp is not None:
+                        if _ok_send_status(getattr(resend_resp, "status_code", 0)):
+                            emit("otp resend", "ok", f"provider={provider_name or attempt_mail.api_provider}")
+                            if mailbox_handle is not None:
+                                code = wait_for_otp(attempt_mail, email, since_ts=otp_issued_at, step=step, handle=mailbox_handle)
+                            else:
+                                code = wait_for_otp(attempt_mail, email, since_ts=otp_issued_at, step=step)
+                        else:
+                            emit(
+                                "otp resend",
+                                "warn",
+                                f"provider={provider_name or attempt_mail.api_provider}; HTTP {getattr(resend_resp, 'status_code', 0)}",
+                            )
+                except Exception as exc:
+                    emit("otp resend", "warn", f"provider={provider_name or attempt_mail.api_provider}; {str(exc)[:120]}")
+
+            if not code:
+                if has_next:
+                    last_error = RuntimeError("OTP timeout")
+                    emit("mailbox fallback", "warn", f"provider={provider_name}; OTP timeout -> next provider")
+                    continue
+                raise RuntimeError("OTP timeout")
+
+            otp_page_url = f"{AUTH_ORIGIN}/email-verification"
+            auth_base["referer"] = otp_page_url
+            validate_flow = str(config.otp_validate_flow or "authorize_continue").strip()
+            ctx = _proof(validate_flow, otp_page_url, validate_flow == "email_otp_validate")
             call_headers = _auth_call_headers(auth_base, navigation_id)
             call_headers.update(ctx["headers"])
-            cont_resp = auth_session.post(
-                f"{AUTH_ORIGIN}/api/accounts/authorize/continue",
-                headers=call_headers,
-                json={"username": {"kind": "email", "value": email}},
-                proxies=proxies, timeout=30,
+            validate = auth_session.post(
+                f"{AUTH_ORIGIN}/api/accounts/email-otp/validate",
+                headers=call_headers, json={"code": code}, proxies=proxies, timeout=30, allow_redirects=False,
             )
-            if cont_resp.status_code not in (200, 302):
-                raise RuntimeError(f"authorize/continue failed: HTTP {cont_resp.status_code} {str(getattr(cont_resp, 'text', ''))[:180]}")
-            cont_url = _extract_continue_url(cont_resp)
-            cont_page_type = _extract_page_type(cont_resp)
-            lane = _detect_auth_lane(cont_url, cont_page_type)
-            if cont_url:
-                final_url = cont_url
-            emit("authorize continue", "ok", f"lane={lane}")
+            if validate.status_code not in (200, 302):
+                raise RuntimeError(f"email-otp/validate failed: HTTP {validate.status_code} {validate.text[:180]}")
+            emit("otp validated", "ok", f"code={code[:2]}****")
 
-        if lane == "existing_account":
-            raise RuntimeError(f"existing account login lane detected: {final_url}")
-
-        emit("authorize", "ok", f"step={'password' if lane == 'password_signup' else 'otp'}")
-
-        def _run_password_signup_lane() -> tuple[str, float]:
-            nonlocal navigation_id
-            pw = str(config.password or "").strip() or _gen_password()
-            pw_page_url = f"{AUTH_ORIGIN}/create-account/password"
-            auth_base["referer"] = pw_page_url
-            ctx = _proof("username_password_create", pw_page_url, True)
-            call_headers = _auth_call_headers(auth_base, navigation_id)
-            call_headers.update(ctx["headers"])
-            reg = auth_session.post(
-                f"{AUTH_ORIGIN}/api/accounts/user/register",
-                headers=call_headers,
-                json={"password": pw, "username": email},
-                proxies=proxies, timeout=30,
-            )
-            if reg.status_code not in (200, 302):
-                raise RuntimeError(f"user/register failed: HTTP {reg.status_code} {reg.text[:180]}")
-            emit("user register", "ok", "password flow")
-
-            reg_continue = _extract_continue_url(reg)
-            if reg_continue:
+            val_continue = _extract_continue_url(validate)
+            if val_continue:
                 _, navigation_id = _follow_auth_continue(
-                    auth_session, reg_continue, base_headers=base_headers,
-                    referer=pw_page_url, proxies=proxies,
+                    auth_session, val_continue, base_headers=base_headers,
+                    referer=otp_page_url, proxies=proxies,
                     navigation_id=navigation_id, override_nav_id=config.document_navigation_id,
                 )
 
-            otp_page_url = f"{AUTH_ORIGIN}/email-verification"
-            auth_base["referer"] = otp_page_url
-            ctx = _proof("authorize_continue", otp_page_url, True)
+            name = str(config.name or "").strip() or _random_profile()[0]
+            about_page_url = f"{AUTH_ORIGIN}/about-you"
+            auth_base["referer"] = about_page_url
+            ctx = _proof("oauth_create_account", about_page_url, True)
             call_headers = _auth_call_headers(auth_base, navigation_id)
             call_headers.update(ctx["headers"])
-            issued_at = time.time()
-            otp_send = auth_session.get(
-                f"{AUTH_ORIGIN}/api/accounts/email-otp/send",
-                headers=call_headers, proxies=proxies, timeout=20,
+            created = auth_session.post(
+                f"{AUTH_ORIGIN}/api/accounts/create_account",
+                headers=call_headers,
+                json={"name": name, "birthdate": str(config.birthdate or "1994-05-20")},
+                proxies=proxies, timeout=30,
             )
-            if not _ok_send_status(getattr(otp_send, "status_code", 0)):
-                raise RuntimeError(f"email-otp/send failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
-            return pw, issued_at
+            if created.status_code != 200:
+                raise RuntimeError(f"create_account failed: HTTP {created.status_code} {created.text[:180]}")
+            continue_url = str((created.json() or {}).get("continue_url") or "").strip()
+            if not continue_url or "code=" not in continue_url:
+                raise RuntimeError("create_account returned no continue_url")
 
-        if lane == "password_signup":
-            password_used, otp_issued_at = _run_password_signup_lane()
-        else:
-            otp_page_url = f"{AUTH_ORIGIN}/email-verification"
-            auth_base["referer"] = otp_page_url
-            ctx = _proof("authorize_continue", otp_page_url, False)
-            call_headers = _auth_call_headers(auth_base, navigation_id)
-            call_headers.update(ctx["headers"])
-            for k in list(call_headers):
-                if k.lower() in ("content-type", "openai-sentinel-so-token"):
-                    call_headers.pop(k, None)
-            otp_issued_at = time.time()
-            otp_send = auth_session.post(
-                f"{AUTH_ORIGIN}/api/accounts/passwordless/send-otp",
-                headers=call_headers, data=b"", proxies=proxies, timeout=25,
+            current = continue_url
+            for _ in range(6):
+                resp = auth_session.get(
+                    current, headers=_hop_headers(current, base_headers, device_id),
+                    proxies=proxies, timeout=25, allow_redirects=False,
+                )
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = str(resp.headers.get("Location") or resp.headers.get("location") or "")
+                    if not loc:
+                        break
+                    current = urljoin(current, loc)
+                    continue
+                break
+            _, access_token, session_token, sess_status = _poll_session_ready(
+                session,
+                base_headers=base_headers,
+                device_id=device_id,
+                proxies=proxies,
             )
-            if not _ok_send_status(getattr(otp_send, "status_code", 0)):
-                if _is_passwordless_disabled_response(otp_send):
-                    emit("passwordless fallback", "warn", "passwordless_disabled -> password signup lane")
-                    password_used, otp_issued_at = _run_password_signup_lane()
-                else:
-                    raise RuntimeError(f"passwordless/send-otp failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
+            if not access_token:
+                raise RuntimeError(f"session missing accessToken: HTTP {sess_status}")
+            emit("account created", "ok", f"email={email}; token_len={len(access_token)}")
+            out_payload: dict[str, Any] = {
+                "success": True,
+                "email": email,
+                "password": password_used,
+                "access_token": access_token,
+                "session_token": session_token,
+                "proxy": config.proxy,
+            }
+            if mailbox_handle is not None:
+                out_payload["mail_provider"] = mailbox_handle.provider
+            if local_pkce_verifier:
+                out_payload["pkce_verifier"] = local_pkce_verifier
+            return out_payload
+        finally:
+            if auth_forwarder is not None:
+                try:
+                    auth_forwarder.close()
+                except Exception:
+                    pass
+            session.close()
 
-        if mailbox_handle is not None:
-            code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step, handle=mailbox_handle)
-        else:
-            code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step)
-        if not code:
-            raise RuntimeError("OTP timeout")
-        otp_page_url = f"{AUTH_ORIGIN}/email-verification"
-        auth_base["referer"] = otp_page_url
-        validate_flow = str(config.otp_validate_flow or "authorize_continue").strip()
-        ctx = _proof(validate_flow, otp_page_url, validate_flow == "email_otp_validate")
-        call_headers = _auth_call_headers(auth_base, navigation_id)
-        call_headers.update(ctx["headers"])
-        validate = auth_session.post(
-            f"{AUTH_ORIGIN}/api/accounts/email-otp/validate",
-            headers=call_headers, json={"code": code}, proxies=proxies, timeout=30, allow_redirects=False,
-        )
-        if validate.status_code not in (200, 302):
-            raise RuntimeError(f"email-otp/validate failed: HTTP {validate.status_code} {validate.text[:180]}")
-        emit("otp validated", "ok", f"code={code[:2]}****")
-
-        val_continue = _extract_continue_url(validate)
-        if val_continue:
-            _, navigation_id = _follow_auth_continue(
-                auth_session, val_continue, base_headers=base_headers,
-                referer=otp_page_url, proxies=proxies,
-                navigation_id=navigation_id, override_nav_id=config.document_navigation_id,
-            )
-
-        name = str(config.name or "").strip() or _random_profile()[0]
-        about_page_url = f"{AUTH_ORIGIN}/about-you"
-        auth_base["referer"] = about_page_url
-        ctx = _proof("oauth_create_account", about_page_url, True)
-        call_headers = _auth_call_headers(auth_base, navigation_id)
-        call_headers.update(ctx["headers"])
-        created = auth_session.post(
-            f"{AUTH_ORIGIN}/api/accounts/create_account",
-            headers=call_headers,
-            json={"name": name, "birthdate": str(config.birthdate or "1994-05-20")},
-            proxies=proxies, timeout=30,
-        )
-        if created.status_code != 200:
-            raise RuntimeError(f"create_account failed: HTTP {created.status_code} {created.text[:180]}")
-        continue_url = str((created.json() or {}).get("continue_url") or "").strip()
-        if not continue_url or "code=" not in continue_url:
-            raise RuntimeError("create_account returned no continue_url")
-
-        current = continue_url
-        for _ in range(6):
-            resp = auth_session.get(
-                current, headers=_hop_headers(current, base_headers, device_id),
-                proxies=proxies, timeout=25, allow_redirects=False,
-            )
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = str(resp.headers.get("Location") or resp.headers.get("location") or "")
-                if not loc:
-                    break
-                current = urljoin(current, loc)
-                continue
-            break
-        _, access_token, session_token, sess_status = _poll_session_ready(
-            session,
-            base_headers=base_headers,
-            device_id=device_id,
-            proxies=proxies,
-        )
-        if not access_token:
-            raise RuntimeError(f"session missing accessToken: HTTP {sess_status}")
-        emit("account created", "ok", f"email={email}; token_len={len(access_token)}")
-        out_payload: dict[str, Any] = {
-            "success": True,
-            "email": email,
-            "password": password_used,
-            "access_token": access_token,
-            "session_token": session_token,
-            "proxy": config.proxy,
-        }
-        if local_pkce_verifier:
-            out_payload["pkce_verifier"] = local_pkce_verifier
-        return out_payload
-    finally:
-        if auth_forwarder is not None:
-            try:
-                auth_forwarder.close()
-            except Exception:
-                pass
-        session.close()
+    raise last_error or RuntimeError("OTP timeout")
