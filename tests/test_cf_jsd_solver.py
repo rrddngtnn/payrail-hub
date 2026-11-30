@@ -4,7 +4,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -264,3 +266,244 @@ def test_env_config_resolvers(monkeypatch):
     # Invalid timeout falls back cleanly
     monkeypatch.setenv("PAYRAIL_CF_JSD_TIMEOUT", "not-a-number")
     assert cf_jsd_solver.resolve_timeout_seconds() == cf_jsd_solver.DEFAULT_TIMEOUT_SECONDS
+
+    # Sandbox script resolution defaults to repo root and honors env override
+    monkeypatch.delenv("PAYRAIL_CF_JSD_SANDBOX_SCRIPT", raising=False)
+    default_script = cf_jsd_solver.resolve_sandbox_script_path()
+    assert default_script.name == cf_jsd_solver.DEFAULT_SANDBOX_SCRIPT_NAME
+    monkeypatch.setenv("PAYRAIL_CF_JSD_SANDBOX_SCRIPT", "/opt/custom/sandbox.mjs")
+    assert cf_jsd_solver.resolve_sandbox_script_path() == Path("/opt/custom/sandbox.mjs")
+
+
+def test_invoke_and_collect_disabled_default_do_zero_work(monkeypatch):
+    monkeypatch.delenv("PAYRAIL_CF_JSD_ENABLED", raising=False)
+
+    def _no_subprocess(*args, **kwargs):
+        raise AssertionError("subprocess.run must not be called when disabled")
+
+    class _NoHttpSession:
+        def get(self, *args, **kwargs):
+            raise AssertionError("session.get must not be called when disabled")
+
+    monkeypatch.setattr(cf_jsd_solver.subprocess, "run", _no_subprocess)
+
+    res_invoke = cf_jsd_solver.invoke_jsd_sandbox(
+        {"r": "ray_disabled", "t": _b64("1764460950")},
+        target_url="https://auth.openai.com/",
+        session=_NoHttpSession(),
+    )
+    assert res_invoke["ok"] is False
+    assert res_invoke["enabled"] is False
+    assert res_invoke["skipped"] is True
+    assert res_invoke["reason"] == "disabled"
+    assert res_invoke["ship"] == []
+    assert res_invoke["ship_count"] == 0
+    assert json.dumps(res_invoke)
+
+    res_collect = cf_jsd_solver.collect_jsd_ship(
+        _NoHttpSession(),
+        "https://auth.openai.com/",
+    )
+    assert res_collect["ok"] is False
+    assert res_collect["enabled"] is False
+    assert res_collect["skipped"] is True
+    assert res_collect["reason"] == "disabled"
+    assert res_collect["ship"] == []
+
+
+def test_invoke_jsd_sandbox_ship_exists_and_sanitizes_env(tmp_path, monkeypatch):
+    now = 1764461000.0
+    local_main_js = tmp_path / "local_main.js"
+    local_main_js.write_text("window.__jsd_stub=1;", encoding="utf-8")
+
+    monkeypatch.setenv("PAYRAIL_CF_JSD_ENABLED", "1")
+    monkeypatch.setenv("PAYRAIL_CF_JSD_MAIN_JS", str(local_main_js))
+    monkeypatch.setenv("PAYRAIL_NODE_BIN", "/custom/bin/node")
+    monkeypatch.setenv("PAYRAIL_CF_JSD_TIMEOUT", "22")
+    monkeypatch.setenv("PAYRAIL_SECRET_KEY", "super-secret-must-not-leak")
+    monkeypatch.setenv("PAYRAIL_PROXY", "http://user:pass@proxy.local:8080")
+
+    captured: dict = {}
+    observed_tempdirs: list[Path] = []
+
+    def _fake_run(cmd, *, capture_output, text, timeout, env, check):
+        captured["cmd"] = list(cmd)
+        captured["timeout"] = timeout
+        captured["env"] = dict(env)
+        params_file = Path(env["CF_JSD_PARAMS_FILE"])
+        main_file = Path(env["CF_JSD_MAIN_JS_FILE"])
+        ship_file = Path(env["CF_JSD_SHIP_FILE"])
+        observed_tempdirs.append(params_file.parent)
+
+        assert params_file.is_file()
+        assert main_file == local_main_js
+        loaded = json.loads(params_file.read_text(encoding="utf-8"))
+        assert loaded["cf_params"]["r"] == "ray_ship_1"
+        assert loaded["url"] == "https://auth.openai.com/log-in"
+
+        ship_payload = {
+            "posts": [
+                {
+                    "url": "/cdn-cgi/challenge-platform/h/b/jsd/r/ray_ship_1",
+                    "method": "POST",
+                    "body": "wp=abc",
+                }
+            ]
+        }
+        ship_file.write_text(json.dumps(ship_payload), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(cf_jsd_solver.subprocess, "run", _fake_run)
+
+    res = cf_jsd_solver.invoke_jsd_sandbox(
+        {"r": "ray_ship_1", "t": _b64(str(now - 10.0))},
+        target_url="https://auth.openai.com/log-in",
+        user_agent="Mozilla/5.0 Chrome/131",
+        now=now,
+    )
+    assert res["ok"] is True
+    assert res["enabled"] is True
+    assert res["skipped"] is False
+    assert res["reason"] == "ship"
+    assert res["node_bin"] == "/custom/bin/node"
+    assert res["timeout_sec"] == 22.0
+    assert res["returncode"] == 0
+    assert res["ship_count"] == 1
+    assert res["ship"][0]["url"] == "/cdn-cgi/challenge-platform/h/b/jsd/r/ray_ship_1"
+    assert captured["cmd"][0] == "/custom/bin/node"
+    assert captured["timeout"] == 22.0
+    assert "PAYRAIL_SECRET_KEY" not in captured["env"]
+    assert "PAYRAIL_PROXY" not in captured["env"]
+    assert captured["env"]["CF_JSD_USER_AGENT"] == "Mozilla/5.0 Chrome/131"
+    assert captured["env"]["CF_JSD_TIMEOUT_MS"] == "22000"
+    # Per-call tempdir must be cleaned up after invocation
+    assert observed_tempdirs and not observed_tempdirs[0].exists()
+    assert json.dumps(res)
+
+
+def test_invoke_jsd_sandbox_noship_empty_and_nonzero_exit(tmp_path, monkeypatch):
+    now = 1764461000.0
+    local_main_js = tmp_path / "main.js"
+    local_main_js.write_text("console.log('noop');", encoding="utf-8")
+
+    monkeypatch.setenv("PAYRAIL_CF_JSD_ENABLED", "true")
+    monkeypatch.setenv("PAYRAIL_CF_JSD_MAIN_JS", str(local_main_js))
+    monkeypatch.delenv("PAYRAIL_NODE_BIN", raising=False)
+
+    # 1. Process exits 0 without writing ship file -> noship
+    monkeypatch.setattr(
+        cf_jsd_solver.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    res_noship = cf_jsd_solver.invoke_jsd_sandbox(
+        {"r": "ray_noship", "t": _b64(str(now - 5.0))},
+        target_url="https://auth.openai.com/",
+        now=now,
+    )
+    assert res_noship["ok"] is False
+    assert res_noship["reason"] == "noship"
+    assert res_noship["ship"] == []
+    assert res_noship["ship_count"] == 0
+
+    # 2. Process writes empty ship list -> noship
+    def _write_empty(cmd, **kw):
+        Path(kw["env"]["CF_JSD_SHIP_FILE"]).write_text("[]", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cf_jsd_solver.subprocess, "run", _write_empty)
+    res_empty = cf_jsd_solver.invoke_jsd_sandbox(
+        {"r": "ray_empty", "t": _b64(str(now - 5.0))},
+        target_url="https://auth.openai.com/",
+        now=now,
+    )
+    assert res_empty["ok"] is False
+    assert res_empty["reason"] == "noship"
+    assert res_empty["ship_count"] == 0
+
+    # 3. Non-zero exit without ship file -> sandbox_error
+    monkeypatch.setattr(
+        cf_jsd_solver.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=1, stdout="", stderr="ReferenceError: x"),
+    )
+    res_err = cf_jsd_solver.invoke_jsd_sandbox(
+        {"r": "ray_err", "t": _b64(str(now - 5.0))},
+        target_url="https://auth.openai.com/",
+        now=now,
+    )
+    assert res_err["ok"] is False
+    assert res_err["reason"] == "sandbox_error"
+    assert res_err["returncode"] == 1
+    assert "ReferenceError" in res_err["error"]
+
+
+def test_invoke_jsd_sandbox_timeout(tmp_path, monkeypatch):
+    now = 1764461000.0
+    local_main_js = tmp_path / "main.js"
+    local_main_js.write_text("while(true){}", encoding="utf-8")
+
+    monkeypatch.setenv("PAYRAIL_CF_JSD_ENABLED", "1")
+    monkeypatch.setenv("PAYRAIL_CF_JSD_MAIN_JS", str(local_main_js))
+    monkeypatch.setenv("PAYRAIL_CF_JSD_TIMEOUT", "4")
+
+    def _raise_timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kw["timeout"])
+
+    monkeypatch.setattr(cf_jsd_solver.subprocess, "run", _raise_timeout)
+
+    res = cf_jsd_solver.invoke_jsd_sandbox(
+        {"r": "ray_timeout", "t": _b64(str(now - 5.0))},
+        target_url="https://auth.openai.com/",
+        now=now,
+    )
+    assert res["ok"] is False
+    assert res["enabled"] is True
+    assert res["skipped"] is False
+    assert res["reason"] == "timeout"
+    assert res["timeout_sec"] == 4.0
+    assert "timed out" in res["error"]
+    assert res["ship"] == []
+
+
+def test_collect_jsd_ship_with_mocked_session_and_subprocess(monkeypatch):
+    now = 1764461000.0
+    monkeypatch.setenv("PAYRAIL_CF_JSD_ENABLED", "1")
+    monkeypatch.delenv("PAYRAIL_CF_JSD_MAIN_JS", raising=False)
+
+    requested_urls: list[str] = []
+
+    class _MockSession:
+        def get(self, url, headers=None, proxies=None, timeout=None):
+            requested_urls.append(url)
+            if url.endswith("main.js"):
+                return SimpleNamespace(status_code=200, text="/* main.js */", url=url)
+            html = (
+                f"<script>window.__CF$cv$params={{r:'ray_e2e',t:'{_b64(str(now - 12.0))}'}};"
+                "var s='/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js';</script>"
+            )
+            return SimpleNamespace(status_code=200, text=html, url=url)
+
+    def _fake_run(cmd, **kw):
+        main_body = Path(kw["env"]["CF_JSD_MAIN_JS_FILE"]).read_text(encoding="utf-8")
+        assert main_body == "/* main.js */"
+        Path(kw["env"]["CF_JSD_SHIP_FILE"]).write_text(
+            json.dumps([{"url": "/cdn-cgi/challenge-platform/h/b/jsd/r/ray_e2e", "body": "payload"}]),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cf_jsd_solver.subprocess, "run", _fake_run)
+
+    res = cf_jsd_solver.collect_jsd_ship(
+        _MockSession(),
+        "https://auth.openai.com/log-in",
+        now=now,
+    )
+    assert res["ok"] is True
+    assert res["reason"] == "ship"
+    assert res["ship_count"] == 1
+    assert requested_urls == [
+        "https://auth.openai.com/log-in",
+        "https://auth.openai.com/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js",
+    ]

@@ -13,7 +13,10 @@ import base64
 import json
 import os
 import re
+import subprocess
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
@@ -21,6 +24,7 @@ CF_COOKIE_NAMES: tuple[str, ...] = ("cf_clearance", "__cf_bm", "_cfuvid", "__cfl
 DEFAULT_MAX_AGE_SECONDS: float = 300.0
 DEFAULT_TIMEOUT_SECONDS: float = 15.0
 DEFAULT_MAIN_JS_PATH: str = "/cdn-cgi/challenge-platform/scripts/jsd/main.js"
+DEFAULT_SANDBOX_SCRIPT_NAME: str = "cf_jsd_sandbox.mjs"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -447,4 +451,493 @@ def fetch_cf_beacon(
         now=now,
         max_age_sec=max_age_sec,
         enabled=True,
+    )
+
+
+def resolve_sandbox_script_path(override: str = "") -> Path:
+    """Resolve the JSD Node sandbox script path."""
+    explicit = str(override or os.environ.get("PAYRAIL_CF_JSD_SANDBOX_SCRIPT", "") or "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path(__file__).resolve().parent.parent / DEFAULT_SANDBOX_SCRIPT_NAME
+
+
+def _looks_like_url_or_web_path(value: str) -> bool:
+    s = str(value or "").strip()
+    return s.startswith(("http://", "https://", "/cdn-cgi/"))
+
+
+def _sanitized_sandbox_env(
+    *,
+    params_file: Path,
+    main_js_file: Path,
+    ship_file: Path,
+    target_url: str,
+    user_agent: str,
+    timeout_sec: float,
+) -> dict[str, str]:
+    """Minimal environment for the Node sandbox subprocess (no secrets/proxies)."""
+    env: dict[str, str] = {}
+    for key in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "NODE_PATH", "LANG", "LC_ALL"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env["CF_JSD_PARAMS_FILE"] = str(params_file)
+    env["CF_JSD_MAIN_JS_FILE"] = str(main_js_file)
+    env["CF_JSD_SHIP_FILE"] = str(ship_file)
+    env["CF_JSD_URL"] = str(target_url or "")
+    if user_agent:
+        env["CF_JSD_USER_AGENT"] = str(user_agent)
+    env["CF_JSD_TIMEOUT_MS"] = str(max(1000, int(float(timeout_sec) * 1000)))
+    return env
+
+
+def _make_sandbox_result(
+    *,
+    ok: bool,
+    enabled: bool,
+    skipped: bool,
+    reason: str,
+    url: str = "",
+    node_bin: str = "",
+    sandbox_script: str = "",
+    main_js_path: str = "",
+    timeout_sec: float = DEFAULT_TIMEOUT_SECONDS,
+    returncode: int | None = None,
+    ship: list[dict[str, Any]] | None = None,
+    stdout: str = "",
+    stderr: str = "",
+    error: str = "",
+) -> dict[str, Any]:
+    entries = list(ship or [])
+    return {
+        "ok": bool(ok),
+        "enabled": bool(enabled),
+        "skipped": bool(skipped),
+        "reason": str(reason),
+        "url": str(url or ""),
+        "node_bin": str(node_bin or ""),
+        "sandbox_script": str(sandbox_script or ""),
+        "main_js_path": str(main_js_path or ""),
+        "timeout_sec": float(timeout_sec),
+        "returncode": int(returncode) if returncode is not None else None,
+        "ship": entries,
+        "ship_count": len(entries),
+        "stdout": str(stdout or ""),
+        "stderr": str(stderr or ""),
+        "error": str(error or ""),
+    }
+
+
+def _read_ship_file(ship_file: Path) -> tuple[list[dict[str, Any]] | None, str]:
+    """Read and normalize the JSON ship file emitted by the Node sandbox."""
+    if not ship_file.exists():
+        return (None, "noship")
+    try:
+        raw = ship_file.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        return (None, f"ship_read_error: {exc}")
+    if not raw:
+        return ([], "")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return (None, f"invalid_ship_json: {exc}")
+
+    items: Any = None
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict):
+        for key in ("posts", "requests", "ship", "beacons"):
+            if isinstance(parsed.get(key), list):
+                items = parsed[key]
+                break
+        if items is None and parsed.get("url"):
+            items = [parsed]
+        elif items is None:
+            items = []
+    else:
+        return (None, "invalid_ship_shape")
+
+    normalized = [dict(item) for item in items if isinstance(item, dict)]
+    return (normalized, "")
+
+
+def _prepare_main_js_file(
+    tmp_dir: Path,
+    *,
+    target_url: str,
+    main_js: str = "",
+    main_js_source: str = "",
+    main_js_url: str = "",
+    session: Any = None,
+    headers: dict[str, str] | None = None,
+    proxies: dict[str, str] | None = None,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> tuple[Path | None, str, str]:
+    """Resolve or fetch main.js into a readable file path.
+
+    Returns ``(path_or_none, reason_on_failure, error_detail)``.
+    """
+    if main_js_source:
+        dst = tmp_dir / "main.js"
+        dst.write_text(str(main_js_source), encoding="utf-8")
+        return (dst, "", "")
+
+    configured = resolve_main_js_setting(main_js)
+    if configured and not _looks_like_url_or_web_path(configured):
+        candidate = Path(configured)
+        if candidate.is_file():
+            return (candidate, "", "")
+        return (None, "main_js_not_found", f"configured main.js not found: {candidate}")
+
+    fetch_url = ""
+    if configured:
+        fetch_url = urljoin(target_url, configured) if target_url else configured
+    elif main_js_url:
+        fetch_url = urljoin(target_url, main_js_url) if target_url else main_js_url
+    elif target_url:
+        fetch_url = urljoin(target_url, DEFAULT_MAIN_JS_PATH)
+
+    parsed = urlparse(fetch_url)
+    if session is None or not hasattr(session, "get") or parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return (None, "missing_main_js", "no local PAYRAIL_CF_JSD_MAIN_JS file or fetchable main_js_url")
+
+    try:
+        resp = _session_get(
+            session,
+            fetch_url,
+            headers=headers,
+            proxies=proxies,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return (None, "main_js_fetch_error", str(exc))
+
+    status = int(getattr(resp, "status_code", 0) or 0)
+    body = str(getattr(resp, "text", "") or "")
+    if status != 200 or not body.strip():
+        return (None, "main_js_fetch_error", f"main.js HTTP {status}")
+
+    dst = tmp_dir / "main.js"
+    dst.write_text(body, encoding="utf-8")
+    return (dst, "", "")
+
+
+def invoke_jsd_sandbox(
+    cf_params: dict[str, Any] | None,
+    *,
+    target_url: str = "",
+    session: Any = None,
+    main_js: str = "",
+    main_js_source: str = "",
+    main_js_url: str = "",
+    sandbox_script: str = "",
+    node_bin: str = "",
+    timeout: float | None = None,
+    user_agent: str = "",
+    headers: dict[str, str] | None = None,
+    proxies: dict[str, str] | None = None,
+    now: float | None = None,
+    max_age_sec: float = DEFAULT_MAX_AGE_SECONDS,
+    check_freshness: bool = True,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Run the Node JSD sandbox in a per-call tempdir and read its ship JSON file.
+
+    Opt-in: unless ``PAYRAIL_CF_JSD_ENABLED`` is truthy (or ``force=True``),
+    returns immediately with ``skipped=True, reason="disabled"`` and performs
+    zero HTTP or subprocess work.
+    """
+    enabled = is_cf_jsd_enabled()
+    eff_timeout = resolve_timeout_seconds(timeout)
+    eff_node = resolve_node_bin(node_bin)
+    script_path = resolve_sandbox_script_path(sandbox_script)
+
+    if not force and not enabled:
+        return _make_sandbox_result(
+            ok=False,
+            enabled=False,
+            skipped=True,
+            reason="disabled",
+            url=target_url,
+            node_bin=eff_node,
+            sandbox_script=str(script_path),
+            timeout_sec=eff_timeout,
+        )
+
+    if not isinstance(cf_params, dict) or not cf_params:
+        return _make_sandbox_result(
+            ok=False,
+            enabled=True,
+            skipped=True,
+            reason="missing_params",
+            url=target_url,
+            node_bin=eff_node,
+            sandbox_script=str(script_path),
+            timeout_sec=eff_timeout,
+        )
+
+    if check_freshness:
+        is_fresh, _ts, _age, fresh_reason = check_params_freshness(
+            cf_params,
+            now=now,
+            max_age_sec=max_age_sec,
+        )
+        if not is_fresh:
+            return _make_sandbox_result(
+                ok=False,
+                enabled=True,
+                skipped=True,
+                reason=fresh_reason,
+                url=target_url,
+                node_bin=eff_node,
+                sandbox_script=str(script_path),
+                timeout_sec=eff_timeout,
+            )
+
+    with tempfile.TemporaryDirectory(prefix="payrail-cf-jsd-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        main_file, main_reason, main_err = _prepare_main_js_file(
+            tmp_dir,
+            target_url=target_url,
+            main_js=main_js,
+            main_js_source=main_js_source,
+            main_js_url=main_js_url,
+            session=session,
+            headers=headers,
+            proxies=proxies,
+            timeout=eff_timeout,
+        )
+        if main_file is None:
+            return _make_sandbox_result(
+                ok=False,
+                enabled=True,
+                skipped=False,
+                reason=main_reason or "missing_main_js",
+                url=target_url,
+                node_bin=eff_node,
+                sandbox_script=str(script_path),
+                timeout_sec=eff_timeout,
+                error=main_err,
+            )
+
+        params_file = tmp_dir / "params.json"
+        ship_file = tmp_dir / "ship.json"
+        params_payload = {
+            "cf_params": dict(cf_params),
+            "url": str(target_url or ""),
+            "user_agent": str(user_agent or ""),
+        }
+        params_file.write_text(json.dumps(params_payload, ensure_ascii=False), encoding="utf-8")
+
+        env = _sanitized_sandbox_env(
+            params_file=params_file,
+            main_js_file=main_file,
+            ship_file=ship_file,
+            target_url=target_url,
+            user_agent=user_agent,
+            timeout_sec=eff_timeout,
+        )
+        cmd = [eff_node, str(script_path), str(params_file), str(main_file), str(ship_file)]
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return _make_sandbox_result(
+                ok=False,
+                enabled=True,
+                skipped=False,
+                reason="timeout",
+                url=target_url,
+                node_bin=eff_node,
+                sandbox_script=str(script_path),
+                main_js_path=str(main_file),
+                timeout_sec=eff_timeout,
+                error=f"node sandbox timed out after {eff_timeout}s: {exc}",
+            )
+        except OSError as exc:
+            return _make_sandbox_result(
+                ok=False,
+                enabled=True,
+                skipped=False,
+                reason="sandbox_launch_error",
+                url=target_url,
+                node_bin=eff_node,
+                sandbox_script=str(script_path),
+                main_js_path=str(main_file),
+                timeout_sec=eff_timeout,
+                error=str(exc),
+            )
+
+        stdout = str(getattr(proc, "stdout", "") or "").strip()
+        stderr = str(getattr(proc, "stderr", "") or "").strip()
+        returncode = int(getattr(proc, "returncode", 0) or 0)
+
+        entries, ship_err = _read_ship_file(ship_file)
+        if entries is None:
+            if ship_err == "noship":
+                if returncode != 0:
+                    return _make_sandbox_result(
+                        ok=False,
+                        enabled=True,
+                        skipped=False,
+                        reason="sandbox_error",
+                        url=target_url,
+                        node_bin=eff_node,
+                        sandbox_script=str(script_path),
+                        main_js_path=str(main_file),
+                        timeout_sec=eff_timeout,
+                        returncode=returncode,
+                        stdout=stdout,
+                        stderr=stderr,
+                        error=stderr or stdout or f"sandbox exited with code {returncode}",
+                    )
+                return _make_sandbox_result(
+                    ok=False,
+                    enabled=True,
+                    skipped=False,
+                    reason="noship",
+                    url=target_url,
+                    node_bin=eff_node,
+                    sandbox_script=str(script_path),
+                    main_js_path=str(main_file),
+                    timeout_sec=eff_timeout,
+                    returncode=returncode,
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+            return _make_sandbox_result(
+                ok=False,
+                enabled=True,
+                skipped=False,
+                reason="invalid_ship",
+                url=target_url,
+                node_bin=eff_node,
+                sandbox_script=str(script_path),
+                main_js_path=str(main_file),
+                timeout_sec=eff_timeout,
+                returncode=returncode,
+                stdout=stdout,
+                stderr=stderr,
+                error=ship_err,
+            )
+
+        if not entries:
+            return _make_sandbox_result(
+                ok=False,
+                enabled=True,
+                skipped=False,
+                reason="noship",
+                url=target_url,
+                node_bin=eff_node,
+                sandbox_script=str(script_path),
+                main_js_path=str(main_file),
+                timeout_sec=eff_timeout,
+                returncode=returncode,
+                ship=[],
+                stdout=stdout,
+                stderr=stderr,
+            )
+
+        return _make_sandbox_result(
+            ok=True,
+            enabled=True,
+            skipped=False,
+            reason="ship",
+            url=target_url,
+            node_bin=eff_node,
+            sandbox_script=str(script_path),
+            main_js_path=str(main_file),
+            timeout_sec=eff_timeout,
+            returncode=returncode,
+            ship=entries,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+
+def collect_jsd_ship(
+    session: Any,
+    target_url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    proxies: dict[str, str] | None = None,
+    main_js: str = "",
+    sandbox_script: str = "",
+    node_bin: str = "",
+    timeout: float | None = None,
+    user_agent: str = "",
+    now: float | None = None,
+    max_age_sec: float = DEFAULT_MAX_AGE_SECONDS,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Fetch beacon HTML via ``session`` and invoke the Node sandbox to collect ship entries.
+
+    Disabled by default unless ``PAYRAIL_CF_JSD_ENABLED`` is truthy (or ``force=True``).
+    Performs no HTTP replay or cookie extraction in this chunk.
+    """
+    enabled = is_cf_jsd_enabled()
+    eff_timeout = resolve_timeout_seconds(timeout)
+    eff_node = resolve_node_bin(node_bin)
+    script_path = resolve_sandbox_script_path(sandbox_script)
+
+    if not force and not enabled:
+        return _make_sandbox_result(
+            ok=False,
+            enabled=False,
+            skipped=True,
+            reason="disabled",
+            url=target_url,
+            node_bin=eff_node,
+            sandbox_script=str(script_path),
+            timeout_sec=eff_timeout,
+        )
+
+    beacon = fetch_cf_beacon(
+        session,
+        target_url,
+        headers=headers,
+        proxies=proxies,
+        timeout=eff_timeout,
+        now=now,
+        max_age_sec=max_age_sec,
+        force=force,
+    )
+    if not beacon["ok"]:
+        return _make_sandbox_result(
+            ok=False,
+            enabled=beacon["enabled"],
+            skipped=beacon["skipped"],
+            reason=beacon["reason"],
+            url=beacon["url"],
+            node_bin=eff_node,
+            sandbox_script=str(script_path),
+            timeout_sec=eff_timeout,
+            error=beacon["error"],
+        )
+
+    return invoke_jsd_sandbox(
+        beacon["cf_params"],
+        target_url=beacon["url"] or target_url,
+        session=session,
+        main_js=main_js,
+        main_js_url=beacon["main_js_url"],
+        sandbox_script=sandbox_script,
+        node_bin=eff_node,
+        timeout=eff_timeout,
+        user_agent=user_agent,
+        headers=headers,
+        proxies=proxies,
+        now=now,
+        max_age_sec=max_age_sec,
+        check_freshness=False,
+        force=force,
     )
