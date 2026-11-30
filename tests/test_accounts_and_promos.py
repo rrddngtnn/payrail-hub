@@ -362,7 +362,7 @@ def test_register_account_offline_flow(monkeypatch):
                 )
             raise AssertionError(f"Unexpected GET {url}")
 
-        def post(self, url, headers=None, json=None, proxies=None, timeout=25, allow_redirects=True):
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
             recorded_posts.append((url, json or {}))
             if url.endswith("/api/auth/signin/openai"):
                 return FakeResp(
@@ -1147,3 +1147,219 @@ def test_register_account_forwards_region_language_to_sentinel(monkeypatch):
     assert all(c["accept_language"] == "vi-VN,vi;q=0.9,en;q=0.8" for c in sentinel_calls)
     auth_gets = [u for u, _ in seen_gets if "auth.openai.com/oauth/authorize" in u]
     assert auth_gets and "client_id=srv_cid" in auth_gets[0] and "code_challenge=SRV_CH" in auth_gets[0]
+
+
+def test_detect_auth_lane_distinguishes_exact_paths():
+    assert account_factory._detect_auth_lane("https://auth.openai.com/create-account/password") == "password_signup"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/email-verification") == "otp"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/create-account/check-email") == "otp"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/log-in") == "existing_account"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/log-in/password") == "existing_account"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/login/password") == "existing_account"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/log-in-or-create-account") == "unknown"
+    assert account_factory._detect_auth_lane("https://auth.openai.com/") == "unknown"
+
+
+def test_signin_form_encoding_retains_authorize_context_and_rejects_login_password(monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    # Context query params retained verbatim by _build_authorize_url
+    ctx_url = (
+        "https://auth.openai.com/oauth/authorize"
+        "?state=st_ctx&code_challenge=CH_CTX&code_challenge_method=S256"
+        "&ext-oai-did=did_srv_1&auth_session_logging_id=log_srv_2"
+        "&login_hint=server%40example.com&screen_hint=signup"
+    )
+    built, verifier = account_factory._build_authorize_url(ctx_url, email="other@example.com", is_nextauth=True)
+    q = parse_qs(urlparse(built).query)
+    assert verifier == ""
+    assert q["ext-oai-did"] == ["did_srv_1"]
+    assert q["auth_session_logging_id"] == ["log_srv_2"]
+    assert q["login_hint"] == ["server@example.com"]
+    assert q["screen_hint"] == ["signup"]
+
+    # End-to-end: signin uses form-urlencoded with callbackUrl=https://chatgpt.com/ and /log-in/password fails fast
+    signin_posts: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, *, json_data=None, text="", headers=None, url=""):
+            self.status_code = status_code
+            self._json_data = json_data
+            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            return self._json_data if self._json_data is not None else json.loads(self.text or "{}")
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"}
+
+        def get(self, url, headers=None, proxies=None, timeout=20, allow_redirects=True):
+            if url.endswith("/auth/login"):
+                return FakeResp(200, text="ok", url=url)
+            if url.endswith("/api/auth/csrf"):
+                return FakeResp(200, json_data={"csrfToken": "csrf_form_1"}, url=url)
+            if "auth.openai.com/oauth/authorize" in url:
+                return FakeResp(200, text="login pw", url="https://auth.openai.com/log-in/password")
+            raise AssertionError(f"Unexpected GET {url}")
+
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
+            if url.endswith("/api/auth/signin/openai"):
+                signin_posts.append({"headers": dict(headers or {}), "json": json, "data": data})
+                return FakeResp(200, json_data={"url": ctx_url}, url=url)
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self):
+            pass
+
+    import curl_cffi.requests as curl_requests
+
+    monkeypatch.setattr(curl_requests, "Session", FakeSession)
+    with pytest.raises(RuntimeError, match="existing account login lane"):
+        register_account(RegistrationConfig(email="existing@example.com", mail=MailConfig(mode="manual", otp="123456")))
+
+    assert len(signin_posts) == 1
+    assert signin_posts[0]["json"] is None
+    assert signin_posts[0]["headers"]["content-type"] == "application/x-www-form-urlencoded"
+    parsed_form = parse_qs(signin_posts[0]["data"])
+    assert parsed_form["csrfToken"] == ["csrf_form_1"]
+    assert parsed_form["callbackUrl"] == ["https://chatgpt.com/"]
+    assert parsed_form["json"] == ["true"]
+
+
+def test_authorize_continue_stage_urls_continue_following_and_passwordless_fallback(monkeypatch):
+    expected_token = _valid_jwt(email="twolane@example.com", account_id="acct_twolane_01")
+    seen_gets: list[tuple[str, dict]] = []
+    seen_posts: list[dict] = []
+    sentinel_stages: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, *, json_data=None, text="", headers=None, url=""):
+            self.status_code = status_code
+            self._json_data = json_data
+            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            return self._json_data if self._json_data is not None else json.loads(self.text or "{}")
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"}
+
+        def get(self, url, headers=None, proxies=None, timeout=20, allow_redirects=True):
+            seen_gets.append((url, dict(headers or {})))
+            if url.endswith("/auth/login"):
+                return FakeResp(200, text="ok", url=url)
+            if url.endswith("/api/auth/csrf"):
+                return FakeResp(200, json_data={"csrfToken": "csrf_2l"}, url=url)
+            if "auth.openai.com/oauth/authorize" in url:
+                # Lands on unrecognized identifier page -> must invoke authorize/continue
+                return FakeResp(200, text='{"documentNavigationId":"nav_init_1"}', url="https://auth.openai.com/log-in-or-create-account")
+            if url == "https://auth.openai.com/email-verification":
+                return FakeResp(200, text='{"documentNavigationId":"nav_verify_2"}', url=url)
+            if url == "https://auth.openai.com/about-you":
+                return FakeResp(200, text='{"documentNavigationId":"nav_about_3"}', url=url)
+            if url.endswith("/api/accounts/email-otp/send"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/auth/session"):
+                return FakeResp(
+                    200,
+                    json_data={"accessToken": expected_token, "sessionToken": "sess_2l"},
+                    headers={"set-cookie": "__Secure-next-auth.session-token=cookie_2l; Path=/; Secure"},
+                    url=url,
+                )
+            return FakeResp(200, text="ok", url=url)
+
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
+            seen_posts.append({"url": url, "headers": dict(headers or {}), "json": json, "data": data})
+            if url.endswith("/api/auth/signin/openai"):
+                return FakeResp(200, json_data={"url": "https://auth.openai.com/oauth/authorize?state=st_2l"}, url=url)
+            if url.endswith("/api/accounts/authorize/continue"):
+                return FakeResp(
+                    200,
+                    json_data={"continue_url": "/email-verification", "page": {"type": "email_otp_verification"}},
+                    url=url,
+                )
+            if url.endswith("/api/accounts/passwordless/send-otp"):
+                # Trigger passwordless_disabled fallback to password signup lane
+                return FakeResp(400, json_data={"error": {"code": "passwordless_disabled"}}, url=url)
+            if url.endswith("/api/accounts/user/register"):
+                return FakeResp(200, json_data={"continue_url": "https://auth.openai.com/email-verification"}, url=url)
+            if url.endswith("/api/accounts/email-otp/validate"):
+                return FakeResp(200, json_data={"continue_url": "https://auth.openai.com/about-you"}, url=url)
+            if url.endswith("/api/accounts/create_account"):
+                return FakeResp(
+                    200,
+                    json_data={"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=cb_2l"},
+                    url=url,
+                )
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self):
+            pass
+
+    import curl_cffi.requests as curl_requests
+
+    def _fake_sentinel(session, device_id, flow, proxy, **kw):
+        sentinel_stages.append({
+            "flow": flow,
+            "page_url": kw.get("page_url", ""),
+            "include_so_token": kw.get("include_so_token"),
+        })
+        hdrs = {
+            "OpenAI-Sentinel-Token": '{"p":"p1","c":"c1","id":"d1","flow":"' + flow + '"}',
+            "OAI-Telemetry": "[1,null]",
+        }
+        if kw.get("include_so_token"):
+            hdrs["OpenAI-Sentinel-SO-Token"] = '{"so":"s1","c":"c1","id":"d1","flow":"' + flow + '"}'
+        return {"token": hdrs["OpenAI-Sentinel-Token"], "so_token": hdrs.get("OpenAI-Sentinel-SO-Token", ""), "oai_sc": "", "headers": hdrs}
+
+    monkeypatch.setattr(curl_requests, "Session", FakeSession)
+    monkeypatch.setattr(account_factory, "_sentinel_context", _fake_sentinel)
+    monkeypatch.setattr(account_factory, "wait_for_otp", lambda *a, **kw: "987654")
+
+    out = register_account(
+        RegistrationConfig(
+            email="twolane@example.com",
+            password="FallbackPassword!1",
+            mail=MailConfig(mode="manual", otp="987654"),
+        )
+    )
+    assert out["success"] is True
+    assert out["password"] == "FallbackPassword!1"
+    assert out["session_token"] == "cookie_2l"
+
+    # authorize/continue sent exact email payload
+    cont_post = [p for p in seen_posts if p["url"].endswith("/api/accounts/authorize/continue")][0]
+    assert cont_post["json"] == {"username": {"kind": "email", "value": "twolane@example.com"}}
+
+    # passwordless/send-otp was token-only, empty body, and stripped Content-Type
+    pwless_post = [p for p in seen_posts if p["url"].endswith("/api/accounts/passwordless/send-otp")][0]
+    assert pwless_post["data"] == b""
+    assert pwless_post["json"] is None
+    assert not any(k.lower() == "content-type" for k in pwless_post["headers"])
+    assert "OpenAI-Sentinel-Token" in pwless_post["headers"]
+    assert "OpenAI-Sentinel-SO-Token" not in pwless_post["headers"]
+    assert pwless_post["headers"]["referer"] == "https://auth.openai.com/email-verification"
+
+    # Stage continue_url GETs followed for both register and validate
+    followed_urls = [u for u, _ in seen_gets]
+    assert "https://auth.openai.com/email-verification" in followed_urls
+    assert "https://auth.openai.com/about-you" in followed_urls
+
+    # Stage page_url and referer bindings verified
+    validate_post = [p for p in seen_posts if p["url"].endswith("/api/accounts/email-otp/validate")][0]
+    assert validate_post["headers"]["referer"] == "https://auth.openai.com/email-verification"
+    assert validate_post["headers"]["x-openai-document-navigation-id"] == "nav_verify_2"
+
+    create_post = [p for p in seen_posts if p["url"].endswith("/api/accounts/create_account")][0]
+    assert create_post["headers"]["referer"] == "https://auth.openai.com/about-you"
+    assert create_post["headers"]["x-openai-document-navigation-id"] == "nav_about_3"
+
+    # Sentinel stage page_url bindings
+    assert any(s["flow"] == "oauth_create_account" and s["page_url"] == "https://auth.openai.com/about-you" for s in sentinel_stages)
+    assert any(s["flow"] == "authorize_continue" and s["page_url"] == "https://auth.openai.com/email-verification" and s["include_so_token"] is False for s in sentinel_stages)
