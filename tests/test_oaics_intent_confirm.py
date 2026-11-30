@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from api_python import http_client, upi_link_service as svc  # noqa: E402
+from api_python import http_client, oaics_flow, upi_link_service as svc  # noqa: E402
 from api_python.rail_specs import GOPAY_SPEC  # noqa: E402
 
 
@@ -48,8 +48,8 @@ def test_resolve_stripe_proxy_routes(monkeypatch):
 
 def test_oaics_confirm_checkout_uses_confirm_token_field(monkeypatch):
     client = _FakeClient()
-    monkeypatch.setattr(svc, "_oaics_headers", lambda *a, **k: {})
-    svc._oaics_confirm_checkout(
+    monkeypatch.setattr(oaics_flow, "_oaics_headers", lambda *a, **k: {})
+    oaics_flow._oaics_confirm_checkout(
         client, "token", "oaics_1", "openai_llc", "ctoken_1",
         "https://chatgpt.com/checkout/verify", 34900000,
         "https://chatgpt.com/checkout/openai_llc/oaics_1", "http://regional.invalid",
@@ -72,7 +72,7 @@ def test_oaics_confirm_stripe_intent_form_and_endpoint():
         "next_action": {"type": "redirect_to_url", "redirect_to_url": {"url": redirect}},
     }
     client = _FakeClient(payload)
-    found, intent_id = svc._oaics_confirm_stripe_intent(
+    found, intent_id = oaics_flow._oaics_confirm_stripe_intent(
         client, "pi_123", "pi_123_secret_abc", "ctoken_1",
         "https://chatgpt.com/checkout/verify", "pk_live_1",
         "stripe-js-id-1", "2025-03-31.basil", "", spec=GOPAY_SPEC,
@@ -126,7 +126,7 @@ def test_br_cpf_tax_id_generated_and_sent_in_confirmation_token():
     assert digits[10] == (0 if r2 >= 10 else r2)
 
     client = _FakeClient({"id": "ctoken_pix_1"})
-    ctok = svc._oaics_confirmation_token(
+    ctok = oaics_flow._oaics_confirmation_token(
         client, "pk_live_1", billing, "test@example.com",
         "https://chatgpt.com/checkout/verify", "js-1", "es-1", "cfg-1", "",
         spec=PIX_SPEC,
@@ -155,11 +155,11 @@ def test_oaics_b_runs_confirm_then_custom_payment_method_start(monkeypatch):
             st, body = responses.pop(0)
             return st, __import__("json").dumps(body), {}
 
-    monkeypatch.setattr(svc, "_oaics_headers", lambda *a, **k: {})
-    monkeypatch.setattr(svc, "_jwt_email", lambda t: "user@example.com")
+    monkeypatch.setattr(oaics_flow, "_oaics_headers", lambda *a, **k: {})
+    monkeypatch.setattr(oaics_flow, "_jwt_email", lambda t: "user@example.com")
     client = _SeqClient()
     steps = []
-    res = svc._run_oaics_custom_method_path(
+    res = oaics_flow._run_oaics_custom_method_path(
         client, "tok", "oaics_ph1", "openai_llc", "http://ph.invalid",
         {"custom_payment_methods": [{"id": "cpmt_gcash_1", "options": {"type": "static"}}]},
         lambda n, s, d: steps.append((n, s, d)), steps,
@@ -181,13 +181,37 @@ def test_oaics_b_runs_confirm_then_custom_payment_method_start(monkeypatch):
 
 def test_setup_intent_uses_setup_intents_endpoint():
     client = _FakeClient({"status": "requires_action"})
-    svc._oaics_confirm_stripe_intent(
+    oaics_flow._oaics_confirm_stripe_intent(
         client, "seti_9", "seti_9_secret_abc", "ctoken_2",
         "https://chatgpt.com/checkout/verify", "pk_live_1",
         "stripe-js-id-2", "2025-03-31.basil", "", spec=GOPAY_SPEC,
         intent_type="setup_intent",
     )
     assert client.calls[0][1] == "https://api.stripe.com/v1/setup_intents/seti_9/confirm"
+
+
+def test_oaics_flow_owns_symbols_without_aliases_on_upi_link_service():
+    moved = (
+        "_import_oaics_runtime",
+        "_oaics_headers",
+        "_oaics_amount_minor",
+        "_usable_custom_methods",
+        "_explicit_custom_method_override",
+        "_match_custom_method",
+        "_resolve_oaics_cpmt_id",
+        "_fetch_oaics_state",
+        "_oaics_submit_taxes",
+        "_oaics_elements_session",
+        "_oaics_confirmation_token",
+        "_oaics_confirm_checkout",
+        "_oaics_confirm_stripe_intent",
+        "_run_oaics_elements_path",
+        "_run_oaics_custom_method_path",
+        "_run_oaics_flow",
+    )
+    for name in moved:
+        assert hasattr(oaics_flow, name), f"missing {name} on oaics_flow"
+        assert not hasattr(svc, name), f"unexpected alias {name} on upi_link_service"
 
 
 if __name__ == "__main__":

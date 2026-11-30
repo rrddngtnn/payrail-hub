@@ -44,6 +44,7 @@ payrail-hub/
     http_client.py     # curl_cffi Chrome client, locale defaults, and request headers
     identity.py        # locale-aware autofill billing identity
     job_queue.py       # job state, single-concurrency queue lock, stale recovery, debug artifacts
+    oaics_flow.py      # OAICS-A (Stripe Elements) and OAICS-B (custom method) orchestration
     proxy_routing.py   # proxy resolution and region rewriting helpers
     rails.py           # rail registration & routing contract
     rail_specs.py      # per-rail parameters (country, currency, method type)

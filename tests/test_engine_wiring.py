@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from api_python import poll_fallback, upi_link_service  # noqa: E402
+from api_python import oaics_flow, poll_fallback, upi_link_service  # noqa: E402
 
 
 def test_engine_imports_poll_fallback_module():
@@ -19,9 +19,12 @@ def test_engine_imports_poll_fallback_module():
 
 
 def test_engine_oaics_runtime_does_not_use_legacy_redirect_extractor():
-    src = open(upi_link_service.__file__, encoding="utf-8").read()
-    assert "extract_gopay_redirect" not in src
-    assert "extract_redirect_candidate" in src
+    svc_src = open(upi_link_service.__file__, encoding="utf-8").read()
+    oaics_src = open(oaics_flow.__file__, encoding="utf-8").read()
+    assert "extract_gopay_redirect" not in svc_src
+    assert "extract_gopay_redirect" not in oaics_src
+    assert "extract_redirect_candidate" in oaics_src
+    assert upi_link_service.oaics_flow is oaics_flow
 
 
 if __name__ == "__main__":
