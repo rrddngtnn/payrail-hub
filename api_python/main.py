@@ -126,7 +126,7 @@ class MultiPromoBody(BaseModel):
 
 
 class AccountCreateBody(BaseModel):
-    email: str = Field(min_length=5, max_length=320)
+    email: str = Field(default="", max_length=320)
     password: str = Field(default="", max_length=256)
     proxy: str = Field(default="", max_length=512)
     region: str = Field(default="ID", max_length=8)
@@ -139,6 +139,14 @@ class AccountCreateBody(BaseModel):
     otp_query_params: dict[str, str] | None = Field(default=None, max_length=32)
     otp_keyword: str = Field(default="", max_length=128)
     otp_wait_ms: int = Field(default=0, ge=0, le=60000)
+    provider_options: dict[str, str] | None = Field(default=None, max_length=32)
+    mail_api_base: str = Field(default="", max_length=512)
+    mail_domain: str = Field(default="", max_length=256)
+    mail_admin_token: str = Field(default="", max_length=512)
+    mail_refresh_token: str = Field(default="", max_length=2048)
+    mail_client_id: str = Field(default="", max_length=256)
+    mail_basic_auth: str = Field(default="", max_length=512)
+    mail_mailbox_token: str = Field(default="", max_length=2048)
     excluded_otps: list[str] = Field(default_factory=list, max_length=32)
     seen_message_ids: list[str] = Field(default_factory=list, max_length=64)
     baseline_code: str = Field(default="", max_length=16)
@@ -408,6 +416,24 @@ async def account_create(request: Request, body: AccountCreateBody):
     proxy = str(body.proxy or "").strip() or resolve_rail_proxy("gopay")
     if not proxy:
         raise HTTPException(status_code=503, detail="Proxy is required for account registration")
+    provider_opts: dict[str, str] = {
+        str(k).strip(): str(v).strip()
+        for k, v in (body.provider_options or {}).items()
+        if str(k).strip() and v is not None and str(v).strip() != ""
+    }
+    for opt_key, raw_val in (
+        ("api_base", body.mail_api_base),
+        ("domain", body.mail_domain),
+        ("admin_token", body.mail_admin_token),
+        ("refresh_token", body.mail_refresh_token),
+        ("client_id", body.mail_client_id),
+        ("basic_auth", body.mail_basic_auth),
+        ("mailbox_token", body.mail_mailbox_token),
+    ):
+        val = str(raw_val or "").strip()
+        if val:
+            provider_opts[opt_key] = val
+
     mail = MailConfig(
         mode=body.otp_mode.strip().lower(),
         otp=body.otp.strip(),
@@ -429,6 +455,7 @@ async def account_create(request: Request, body: AccountCreateBody):
         imap_password=body.imap_password,
         imap_mailbox=body.imap_mailbox.strip() or "INBOX",
         timeout=float(body.otp_timeout),
+        provider_options=provider_opts,
     )
     cfg = RegistrationConfig(
         email=body.email.strip(),

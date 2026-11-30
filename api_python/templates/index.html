@@ -1128,6 +1128,14 @@
                   <label for="accOtpProvider">OTP provider</label>
                   <select id="accOtpProvider" name="otp_provider">
                     <option value="generic">generic</option>
+                    <option value="mailtm">mailtm</option>
+                    <option value="tempmail_lol">tempmail_lol</option>
+                    <option value="cfworker">cfworker</option>
+                    <option value="outlook_graph">outlook_graph</option>
+                    <option value="local_sink">local_sink</option>
+                    <option value="mailpit">mailpit</option>
+                    <option value="mailhog">mailhog</option>
+                    <option value="moemail">moemail</option>
                     <option value="icloud_sidecar">icloud_sidecar</option>
                     <option value="icloud">icloud</option>
                     <option value="icloud_url">icloud_url</option>
@@ -1143,9 +1151,41 @@
                   <label for="accOtpWaitMs">OTP wait (ms)</label>
                   <input id="accOtpWaitMs" name="otp_wait_ms" type="number" min="0" max="60000" step="500" value="0" placeholder="0 – 60000">
                 </div>
+                <div>
+                  <label for="accMailApiBase">Provider API base</label>
+                  <input id="accMailApiBase" name="mail_api_base" type="url" autocomplete="off" placeholder="https://mail-worker.example.com">
+                </div>
+                <div>
+                  <label for="accMailDomain">Provider domain</label>
+                  <input id="accMailDomain" name="mail_domain" type="text" autocomplete="off" placeholder="example.com">
+                </div>
+                <div>
+                  <label for="accMailAdminToken">Provider admin token</label>
+                  <input id="accMailAdminToken" name="mail_admin_token" type="password" autocomplete="off" placeholder="x-admin-auth / API key">
+                </div>
+                <div>
+                  <label for="accMailMailboxToken">Mailbox token / JWT</label>
+                  <input id="accMailMailboxToken" name="mail_mailbox_token" type="password" autocomplete="off" placeholder="Optional pre-issued token">
+                </div>
+                <div>
+                  <label for="accMailClientId">OAuth client ID</label>
+                  <input id="accMailClientId" name="mail_client_id" type="text" autocomplete="off" placeholder="Outlook / Graph client_id">
+                </div>
+                <div>
+                  <label for="accMailRefreshToken">OAuth refresh token</label>
+                  <input id="accMailRefreshToken" name="mail_refresh_token" type="password" autocomplete="off" placeholder="Outlook / Graph refresh_token">
+                </div>
+                <div>
+                  <label for="accMailBasicAuth">Sink basic auth</label>
+                  <input id="accMailBasicAuth" name="mail_basic_auth" type="password" autocomplete="off" placeholder="user:pass (Mailpit/MailHog)">
+                </div>
                 <div class="field-span-all">
                   <label for="accOtpQueryParams">OTP query params (JSON object)</label>
                   <textarea id="accOtpQueryParams" name="otp_query_params" class="textarea-compact" autocomplete="off" spellcheck="false" placeholder='{"peek": "true"}'></textarea>
+                </div>
+                <div class="field-span-all">
+                  <label for="accProviderOptions">Provider options (JSON object)</label>
+                  <textarea id="accProviderOptions" name="provider_options" class="textarea-compact" autocomplete="off" spellcheck="false" placeholder='{"api_base": "https://..."}'></textarea>
                 </div>
               </div>
             </div>
@@ -2090,6 +2130,7 @@
       }
 
       let otpQueryParams = null;
+      let providerOptions = null;
       let excludedOtps = [];
       let seenMessageIds = [];
       let otpWaitMs = 0;
@@ -2097,6 +2138,7 @@
       let otpTimeout = 90;
       try {
         otpQueryParams = parseOtpQueryParams($('#accOtpQueryParams')?.value);
+        providerOptions = parseOtpQueryParams($('#accProviderOptions')?.value);
         excludedOtps = parseListInput($('#accExcludedOtps')?.value, 32, 'Excluded OTPs');
         seenMessageIds = parseListInput($('#accSeenMessageIds')?.value, 64, 'Seen message IDs');
 
@@ -2138,6 +2180,13 @@
         otp_provider: ($('#accOtpProvider')?.value || '').trim().toLowerCase() || 'generic',
         otp_keyword: ($('#accOtpKeyword')?.value || '').trim(),
         otp_wait_ms: otpWaitMs,
+        mail_api_base: ($('#accMailApiBase')?.value || '').trim(),
+        mail_domain: ($('#accMailDomain')?.value || '').trim(),
+        mail_admin_token: ($('#accMailAdminToken')?.value || '').trim(),
+        mail_refresh_token: ($('#accMailRefreshToken')?.value || '').trim(),
+        mail_client_id: ($('#accMailClientId')?.value || '').trim(),
+        mail_basic_auth: ($('#accMailBasicAuth')?.value || '').trim(),
+        mail_mailbox_token: ($('#accMailMailboxToken')?.value || '').trim(),
         excluded_otps: excludedOtps,
         seen_message_ids: seenMessageIds,
         baseline_code: ($('#accBaselineCode')?.value || '').trim(),
@@ -2164,6 +2213,9 @@
       };
       if (otpQueryParams !== null) {
         payload.otp_query_params = otpQueryParams;
+      }
+      if (providerOptions !== null) {
+        payload.provider_options = providerOptions;
       }
 
       const createBtn = $('#accCreateBtn');

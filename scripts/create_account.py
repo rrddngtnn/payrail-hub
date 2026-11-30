@@ -13,9 +13,24 @@ from account_factory import MailConfig, RegistrationConfig, register_account  # 
 from proxy_routing import resolve_rail_proxy  # noqa: E402
 
 
+def _parse_json_object(raw: str, flag_name: str) -> dict[str, str]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{flag_name} must be a JSON object")
+    out: dict[str, str] = {}
+    for key, val in parsed.items():
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            out[str(key)] = "true" if val else "false"
+        else:
+            out[str(key)] = str(val)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create a ChatGPT account and capture its accessToken")
-    parser.add_argument("--email", required=True)
+    parser.add_argument("--email", default="", help="required unless mailbox adapter provisions one")
     parser.add_argument("--password", default="", help="empty = generated")
     parser.add_argument("--proxy", default="")
     parser.add_argument("--region", default="ID")
@@ -28,6 +43,14 @@ def main() -> int:
     parser.add_argument("--otp-query-json", default="", help='JSON object of extra query params, e.g. {"after":"..."}')
     parser.add_argument("--otp-keyword", default="")
     parser.add_argument("--otp-wait-ms", type=int, default=0)
+    parser.add_argument("--provider-options-json", default="", help="JSON object of mailbox provider options")
+    parser.add_argument("--mail-api-base", "--api-base", dest="mail_api_base", default="", help="Base URL for mailbox provider adapter")
+    parser.add_argument("--mail-domain", "--domain", dest="mail_domain", default="", help="Mailbox domain for provider provisioning")
+    parser.add_argument("--mail-admin-token", "--admin-token", dest="mail_admin_token", default="", help="Admin auth token for self-hosted mailbox adapters")
+    parser.add_argument("--mail-refresh-token", "--refresh-token", dest="mail_refresh_token", default="", help="OAuth2 refresh token (e.g. outlook_graph)")
+    parser.add_argument("--mail-client-id", "--client-id", dest="mail_client_id", default="", help="OAuth2 client_id (e.g. outlook_graph)")
+    parser.add_argument("--mail-basic-auth", "--basic-auth", dest="mail_basic_auth", default="", help="Basic auth credentials user:pass (e.g. local_sink)")
+    parser.add_argument("--mail-mailbox-token", "--mailbox-token", dest="mail_mailbox_token", default="", help="Pre-issued mailbox JWT/bearer/inbox token")
     parser.add_argument("--exclude-otp", action="append", default=[])
     parser.add_argument("--seen-message-id", action="append", default=[])
     parser.add_argument("--baseline-code", default="")
@@ -63,20 +86,29 @@ def main() -> int:
     query_params: dict[str, str] = {}
     if args.otp_query_json.strip():
         try:
-            parsed = json.loads(args.otp_query_json)
-        except json.JSONDecodeError as exc:
+            query_params = _parse_json_object(args.otp_query_json, "--otp-query-json")
+        except (json.JSONDecodeError, ValueError) as exc:
             print(f"ERROR: invalid --otp-query-json: {exc}", file=sys.stderr)
             return 1
-        if not isinstance(parsed, dict):
-            print("ERROR: --otp-query-json must be a JSON object", file=sys.stderr)
+    provider_options: dict[str, str] = {}
+    if args.provider_options_json.strip():
+        try:
+            provider_options = _parse_json_object(args.provider_options_json, "--provider-options-json")
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(f"ERROR: invalid --provider-options-json: {exc}", file=sys.stderr)
             return 1
-        for key, val in parsed.items():
-            if val is None:
-                continue
-            if isinstance(val, bool):
-                query_params[str(key)] = "true" if val else "false"
-            else:
-                query_params[str(key)] = str(val)
+    for opt_key, raw_val in (
+        ("api_base", args.mail_api_base),
+        ("domain", args.mail_domain),
+        ("admin_token", args.mail_admin_token),
+        ("refresh_token", args.mail_refresh_token),
+        ("client_id", args.mail_client_id),
+        ("basic_auth", args.mail_basic_auth),
+        ("mailbox_token", args.mail_mailbox_token),
+    ):
+        val = str(raw_val or "").strip()
+        if val:
+            provider_options[opt_key] = val
     if int(args.otp_wait_ms or 0) < 0:
         print("ERROR: --otp-wait-ms must be non-negative", file=sys.stderr)
         return 1
@@ -102,6 +134,7 @@ def main() -> int:
         imap_password=args.imap_password,
         imap_mailbox=args.imap_mailbox,
         timeout=args.otp_timeout,
+        provider_options=provider_options,
     )
     cfg = RegistrationConfig(
         email=args.email.strip(),
