@@ -597,3 +597,114 @@ def test_checkout_and_approve_sentinel_sync_oai_sc():
             assert any(name == "oai-sc" and val == "sc_checkout_sync_1" and domain == "chatgpt.com" for name, val, domain in jar.items)
     finally:
         sentinel_quickjs._set_last_oai_sc("")
+
+
+def _make_executable(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_resolve_node_binary_env_override_and_which_fallback(monkeypatch):
+    monkeypatch.setenv("PAYRAIL_NODE_PATH", "  /opt/custom/payrail-node  ")
+    monkeypatch.setenv("OPENAI_SENTINEL_NODE_PATH", "/opt/custom/openai-node")
+    monkeypatch.setattr(sentinel_quickjs.shutil, "which", lambda name: "/usr/bin/node")
+    assert sentinel_quickjs._resolve_node_binary() == "/opt/custom/payrail-node"
+
+    monkeypatch.delenv("PAYRAIL_NODE_PATH", raising=False)
+    assert sentinel_quickjs._resolve_node_binary() == "/opt/custom/openai-node"
+
+    monkeypatch.delenv("OPENAI_SENTINEL_NODE_PATH", raising=False)
+    monkeypatch.setattr(sentinel_quickjs.shutil, "which", lambda name: "/custom/path/bin/node" if name == "node" else None)
+    assert sentinel_quickjs._resolve_node_binary() == "/custom/path/bin/node"
+
+
+def test_resolve_node_binary_nvm_newest_and_usr_fallbacks(tmp_path, monkeypatch):
+    monkeypatch.delenv("PAYRAIL_NODE_PATH", raising=False)
+    monkeypatch.delenv("OPENAI_SENTINEL_NODE_PATH", raising=False)
+    monkeypatch.delenv("NVM_DIR", raising=False)
+    monkeypatch.setattr(sentinel_quickjs.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(sentinel_quickjs.Path, "home", classmethod(lambda cls: tmp_path))
+
+    nvm_versions = tmp_path / ".nvm" / "versions" / "node"
+    _make_executable(nvm_versions / "v8.17.0" / "bin" / "node")
+    _make_executable(nvm_versions / "v20.9.0" / "bin" / "node")
+    _make_executable(nvm_versions / "v20.11.1" / "bin" / "node")
+    newest = _make_executable(nvm_versions / "v24.22.3" / "bin" / "node")
+    # Higher version directory with non-executable node file must be skipped
+    broken_dir = nvm_versions / "v25.0.0" / "bin"
+    broken_dir.mkdir(parents=True, exist_ok=True)
+    (broken_dir / "node").write_text("not executable", encoding="utf-8")
+    (broken_dir / "node").chmod(0o644)
+
+    fake_usr_local = _make_executable(tmp_path / "usr" / "local" / "bin" / "node")
+    fake_usr_bin = _make_executable(tmp_path / "usr" / "bin" / "node")
+    monkeypatch.setattr(sentinel_quickjs, "_COMMON_NODE_PATHS", (fake_usr_local, fake_usr_bin))
+
+    assert sentinel_quickjs._resolve_node_binary() == str(newest)
+
+    # Without NVM directory, falls back to common /usr paths in order
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    monkeypatch.setattr(sentinel_quickjs.Path, "home", classmethod(lambda cls: empty_home))
+    assert sentinel_quickjs._resolve_node_binary() == str(fake_usr_local)
+
+    monkeypatch.setattr(sentinel_quickjs, "_COMMON_NODE_PATHS", (tmp_path / "missing" / "node", fake_usr_bin))
+    assert sentinel_quickjs._resolve_node_binary() == str(fake_usr_bin)
+
+    # Final fallback when nothing exists
+    monkeypatch.setattr(sentinel_quickjs, "_COMMON_NODE_PATHS", (tmp_path / "missing1" / "node", tmp_path / "missing2" / "node"))
+    assert sentinel_quickjs._resolve_node_binary() == "node"
+
+
+def test_sanitized_node_env_includes_discovered_node_dir_in_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("PAYRAIL_NODE_PATH", raising=False)
+    monkeypatch.delenv("OPENAI_SENTINEL_NODE_PATH", raising=False)
+    monkeypatch.delenv("NVM_DIR", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("PAYRAIL_SECRET_KEY", "do-not-leak")
+    monkeypatch.setattr(sentinel_quickjs.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(sentinel_quickjs.Path, "home", classmethod(lambda cls: tmp_path))
+
+    nvm_node = _make_executable(tmp_path / ".nvm" / "versions" / "node" / "v24.22.3" / "bin" / "node")
+    nvm_bin_dir = str(nvm_node.parent)
+
+    env = sentinel_quickjs._sanitized_node_env(Path("/tmp/sdk.js"), Path("/tmp/q.js"), 10000)
+    assert "PAYRAIL_SECRET_KEY" not in env
+    path_parts = env["PATH"].split(sentinel_quickjs.os.pathsep)
+    assert path_parts[0] == nvm_bin_dir
+    assert "/usr/bin" in path_parts
+    assert "/bin" in path_parts
+
+    # No duplicate entry when node directory is already present in PATH
+    monkeypatch.setenv("PATH", f"/usr/bin{sentinel_quickjs.os.pathsep}{nvm_bin_dir}")
+    env_dedup = sentinel_quickjs._sanitized_node_env(Path("/tmp/sdk.js"), Path("/tmp/q.js"), 10000)
+    dedup_parts = env_dedup["PATH"].split(sentinel_quickjs.os.pathsep)
+    assert dedup_parts.count(nvm_bin_dir) == 1
+
+    # When PATH is unset, still provides the discovered node directory
+    monkeypatch.delenv("PATH", raising=False)
+    env_no_path = sentinel_quickjs._sanitized_node_env(Path("/tmp/sdk.js"), Path("/tmp/q.js"), 10000)
+    assert env_no_path["PATH"] == nvm_bin_dir
+
+    # _run_quickjs_action passes the resolved node binary and PATH containing its directory
+    seen: dict = {}
+
+    def _fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["env"] = kwargs["env"]
+        return SimpleNamespace(returncode=0, stdout='{"request_p":"ok"}', stderr="")
+
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(sentinel_quickjs.subprocess, "run", _fake_run)
+    out = sentinel_quickjs._run_quickjs_action(
+        action="requirements",
+        sdk_file=Path("/tmp/sdk.js"),
+        quickjs_script=Path("/tmp/q.js"),
+        payload={"device_id": "did-path-test"},
+        timeout_ms=5000,
+    )
+    assert out == {"request_p": "ok"}
+    assert seen["cmd"][0] == str(nvm_node)
+    assert seen["env"]["PATH"].split(sentinel_quickjs.os.pathsep)[0] == nvm_bin_dir
