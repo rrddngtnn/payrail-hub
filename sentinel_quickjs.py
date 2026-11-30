@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -344,12 +345,75 @@ def _extract_session_proxy(session: Any, proxy: str = "") -> str:
     return ""
 
 
+_COMMON_NODE_PATHS: tuple[Path, ...] = (
+    Path("/usr/local/bin/node"),
+    Path("/usr/bin/node"),
+)
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _nvm_version_sort_key(version_dir_name: str) -> tuple[int, int, int, int, str]:
+    match = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(.*)$", version_dir_name)
+    if not match:
+        return (-1, -1, -1, 0, version_dir_name)
+    major = int(match.group(1))
+    minor = int(match.group(2) or 0)
+    patch = int(match.group(3) or 0)
+    suffix = (match.group(4) or "").strip()
+    is_stable = 1 if not suffix else 0
+    return (major, minor, patch, is_stable, version_dir_name)
+
+
 def _resolve_node_binary() -> str:
-    return (
-        os.getenv("PAYRAIL_NODE_PATH", "").strip()
-        or os.getenv("OPENAI_SENTINEL_NODE_PATH", "").strip()
-        or "node"
-    )
+    """Discover Node.js binary: env overrides -> PATH -> NVM (newest) -> common /usr paths."""
+    for env_key in ("PAYRAIL_NODE_PATH", "OPENAI_SENTINEL_NODE_PATH"):
+        configured = os.getenv(env_key, "").strip()
+        if configured:
+            return configured
+
+    which_node = shutil.which("node")
+    if which_node:
+        return which_node
+
+    nvm_roots: list[Path] = []
+    nvm_dir = os.getenv("NVM_DIR", "").strip()
+    if nvm_dir:
+        nvm_roots.append(Path(nvm_dir).expanduser())
+    try:
+        default_nvm = Path.home() / ".nvm"
+        if default_nvm not in nvm_roots:
+            nvm_roots.append(default_nvm)
+    except (RuntimeError, OSError):
+        pass
+
+    for nvm_root in nvm_roots:
+        versions_dir = nvm_root / "versions" / "node"
+        try:
+            if not versions_dir.is_dir():
+                continue
+            version_dirs = sorted(
+                (entry for entry in versions_dir.iterdir() if entry.is_dir()),
+                key=lambda entry: _nvm_version_sort_key(entry.name),
+                reverse=True,
+            )
+        except OSError:
+            continue
+        for ver_dir in version_dirs:
+            candidate = ver_dir / "bin" / "node"
+            if _is_executable_file(candidate):
+                return str(candidate)
+
+    for candidate in _COMMON_NODE_PATHS:
+        if _is_executable_file(candidate):
+            return str(candidate)
+
+    return "node"
 
 
 def _quickjs_script_path() -> Path:
@@ -693,13 +757,39 @@ process.stdin.on('end', async () => {
 """.strip()
 
 
-def _sanitized_node_env(sdk_file: Path, quickjs_script: Path, timeout_ms: int) -> dict[str, str]:
+def _sanitized_node_env(
+    sdk_file: Path,
+    quickjs_script: Path,
+    timeout_ms: int,
+    *,
+    node_binary: Optional[str] = None,
+) -> dict[str, str]:
     """Minimal environment for the child Node VM — never forward secrets/proxy creds."""
     env: dict[str, str] = {}
     for key in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "NODE_PATH", "LANG", "LC_ALL"):
         val = os.environ.get(key)
         if val:
             env[key] = val
+
+    resolved_node = (node_binary if node_binary is not None else _resolve_node_binary()).strip()
+    node_dir = ""
+    if resolved_node:
+        if os.path.dirname(resolved_node):
+            node_dir = os.path.dirname(os.path.abspath(resolved_node))
+        else:
+            located = shutil.which(resolved_node)
+            if located:
+                node_dir = os.path.dirname(os.path.abspath(located))
+
+    existing_path = env.get("PATH", "")
+    path_entries = [p for p in existing_path.split(os.pathsep) if p] if existing_path else []
+    if node_dir:
+        norm_node_dir = os.path.normpath(node_dir)
+        if not any(os.path.normpath(entry) == norm_node_dir for entry in path_entries):
+            path_entries.insert(0, node_dir)
+    if path_entries:
+        env["PATH"] = os.pathsep.join(path_entries)
+
     env["OPENAI_SENTINEL_SDK_FILE"] = str(sdk_file)
     env["OPENAI_SENTINEL_QUICKJS_SCRIPT"] = str(quickjs_script)
     env["OPENAI_SENTINEL_VM_TIMEOUT_MS"] = str(min(timeout_ms, 60000))
@@ -716,13 +806,14 @@ def _run_quickjs_action(
 ) -> dict:
     body = dict(payload)
     body["action"] = action
+    node_bin = _resolve_node_binary()
     proc = subprocess.run(
-        [_resolve_node_binary(), "-e", _WRAPPER_JS],
+        [node_bin, "-e", _WRAPPER_JS],
         input=json.dumps(body, ensure_ascii=False),
         text=True,
         capture_output=True,
         timeout=_timeout_sec(timeout_ms, grace_sec=min(1.0, max(0.25, float(timeout_ms) / 4000.0))),
-        env=_sanitized_node_env(sdk_file, quickjs_script, timeout_ms),
+        env=_sanitized_node_env(sdk_file, quickjs_script, timeout_ms, node_binary=node_bin),
     )
     if proc.returncode != 0:
         raise RuntimeError(f"QuickJS execution failed: {(proc.stderr or proc.stdout or 'unknown').strip()[:300]}")
