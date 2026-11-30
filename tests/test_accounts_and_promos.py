@@ -92,11 +92,11 @@ def test_apply_promo_and_team_options_merges_and_ignores_empty():
     assert body["team_plan_data"] == {"existing": True, "seat_quantity": 3}
 
 
-def test_run_upi_extract_local_passes_promo_and_team_options(tmp_path, monkeypatch):
+def test_payrail_extract_passes_promo_and_team_options(tmp_path, monkeypatch):
     script_path = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "scripts", "run_upi_extract_local.py")
+        os.path.join(os.path.dirname(__file__), "..", "scripts", "payrail_extract.py")
     )
-    spec = importlib.util.spec_from_file_location("run_upi_extract_local_mod", script_path)
+    spec = importlib.util.spec_from_file_location("payrail_extract_mod", script_path)
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
@@ -116,7 +116,7 @@ def test_run_upi_extract_local_passes_promo_and_team_options(tmp_path, monkeypat
         sys,
         "argv",
         [
-            "run_upi_extract_local.py",
+            "payrail_extract.py",
             "--session-file",
             str(session_file),
             "--rail",

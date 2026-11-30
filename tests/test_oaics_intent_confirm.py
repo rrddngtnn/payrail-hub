@@ -90,7 +90,7 @@ def test_oaics_confirm_stripe_intent_form_and_endpoint():
 
 
 def test_cli_adds_repo_root_for_sentinel_quickjs():
-    cli_path = os.path.join(os.path.dirname(__file__), "..", "scripts", "run_upi_extract_local.py")
+    cli_path = os.path.join(os.path.dirname(__file__), "..", "scripts", "payrail_extract.py")
     src = open(cli_path, encoding="utf-8").read()
     assert "sys.path.insert(0, ROOT)" in src
     assert "sys.path.insert(0, os.path.join(ROOT, 'api_python'))" in src

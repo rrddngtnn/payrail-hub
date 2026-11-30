@@ -16,11 +16,17 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+try:
+    from . import proxy_routing
+except ImportError:
+    import proxy_routing
+
 ACCOUNTS_CHECK_URL = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
 COUPON_CHECK_URL = "https://chatgpt.com/backend-api/promo_campaign/check_coupon"
 PROMO_ELIGIBILITY_URL_TEMPLATE = "https://chatgpt.com/backend-api/promotions/eligibility/{code}?type=promo"
 DEFAULT_COUPON = "plus-1-month-free"
 DEFAULT_PRECHECK_TIMEOUT = 12.0
+PRECHECK_PROXY_RETRY_ATTEMPTS = 3
 
 
 def _is_disabled_coupon(raw: Any) -> bool:
@@ -250,6 +256,37 @@ def _http_get(
         session.close()
 
 
+def _http_get_with_retry(
+    url: str,
+    *,
+    headers: dict[str, str],
+    proxy: str = "",
+    timeout: float = DEFAULT_PRECHECK_TIMEOUT,
+    base_proxy: str = "",
+    max_attempts: int = PRECHECK_PROXY_RETRY_ATTEMPTS,
+) -> tuple[int, str, str]:
+    """Perform GET via ``_http_get`` with auto-rotated SID retry on proxy/network failures."""
+    attempts = max(1, int(max_attempts))
+    current_proxy = str(proxy or "").strip()
+    rotation_source = str(base_proxy or current_proxy).strip()
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        active_proxy = (
+            proxy_routing._proxy_with_fresh_sid(rotation_source)
+            if attempt > 1 and rotation_source
+            else current_proxy
+        )
+        try:
+            status, text = _http_get(url, headers=headers, proxy=active_proxy, timeout=timeout)
+            return (status, text, active_proxy)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts or not proxy_routing.is_retryable_proxy_error(exc):
+                raise
+    assert last_exc is not None
+    raise last_exc
+
+
 def _is_paid_plan(plan_type: str) -> bool:
     norm = str(plan_type or "").strip().lower()
     if not norm or norm == "free":
@@ -374,11 +411,18 @@ def _check_promo_eligibility_fallback(
     plan_type: str,
     email: str,
     account_id: str,
+    base_proxy: str = "",
 ) -> dict[str, Any] | None:
     """Fallback coupon capability check via ``/backend-api/promotions/eligibility/{code}?type=promo``."""
     promo_url = PROMO_ELIGIBILITY_URL_TEMPLATE.format(code=quote(coupon_slug, safe=""))
     try:
-        e_status, e_text = _http_get(promo_url, headers=headers, proxy=proxy, timeout=timeout)
+        e_status, e_text, _ = _http_get_with_retry(
+            promo_url,
+            headers=headers,
+            proxy=proxy,
+            base_proxy=base_proxy or proxy,
+            timeout=timeout,
+        )
     except Exception:
         return None
 
@@ -504,9 +548,16 @@ def check_promos_sync(
 
     headers = _build_headers(token, account_id=jwt_account_id)
     timeout = _precheck_timeout()
-    proxy_url = str(proxy or "").strip()
+    base_proxy = str(proxy or "").strip()
+    proxy_url = base_proxy
     try:
-        status, text = _http_get(ACCOUNTS_CHECK_URL, headers=headers, proxy=proxy_url, timeout=timeout)
+        status, text, proxy_url = _http_get_with_retry(
+            ACCOUNTS_CHECK_URL,
+            headers=headers,
+            proxy=proxy_url,
+            base_proxy=base_proxy,
+            timeout=timeout,
+        )
     except Exception:
         result["success"] = False
         result["reason"] = "fetch-error"
@@ -542,7 +593,13 @@ def check_promos_sync(
         url = f"{COUPON_CHECK_URL}?coupon={quote(slug, safe='')}&is_coupon_from_query_param=true"
         item: dict[str, Any] = {"coupon": slug, "state": "offline", "eligible": False, "reason": "fetch-error"}
         try:
-            c_status, c_text = _http_get(url, headers=headers, proxy=proxy_url, timeout=timeout)
+            c_status, c_text, proxy_url = _http_get_with_retry(
+                url,
+                headers=headers,
+                proxy=proxy_url,
+                base_proxy=base_proxy,
+                timeout=timeout,
+            )
         except Exception:
             item["reason"] = "fetch-error"
             result["promos"].append(item)
@@ -609,11 +666,18 @@ def precheck_account_sync(
         )
 
     timeout = _precheck_timeout()
-    proxy_url = str(proxy or "").strip()
+    base_proxy = str(proxy or "").strip()
+    proxy_url = base_proxy
     headers = _build_headers(token, account_id=account_id)
 
     try:
-        status, text = _http_get(ACCOUNTS_CHECK_URL, headers=headers, proxy=proxy_url, timeout=timeout)
+        status, text, proxy_url = _http_get_with_retry(
+            ACCOUNTS_CHECK_URL,
+            headers=headers,
+            proxy=proxy_url,
+            base_proxy=base_proxy,
+            timeout=timeout,
+        )
     except Exception:
         return _make_result(
             ok=False,
@@ -701,7 +765,13 @@ def precheck_account_sync(
     coupon_url = f"{COUPON_CHECK_URL}?coupon={quote(coupon_slug, safe='')}&is_coupon_from_query_param=true"
     primary_result: dict[str, Any] | None = None
     try:
-        c_status, c_text = _http_get(coupon_url, headers=headers, proxy=proxy_url, timeout=timeout)
+        c_status, c_text, proxy_url = _http_get_with_retry(
+            coupon_url,
+            headers=headers,
+            proxy=proxy_url,
+            base_proxy=base_proxy,
+            timeout=timeout,
+        )
     except Exception:
         primary_result = _make_result(
             ok=False,
@@ -859,6 +929,7 @@ def precheck_account_sync(
         coupon_slug,
         headers=headers,
         proxy=proxy_url,
+        base_proxy=base_proxy,
         timeout=timeout,
         plan_type=plan_type,
         email=email,
