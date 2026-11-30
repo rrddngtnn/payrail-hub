@@ -886,7 +886,14 @@ def test_sentinel_proxy_fetch_helper_and_kwargs_forwarding():
 
     def _fake_run(*, action, sdk_file, quickjs_script, payload, timeout_ms):
         captured.append({"action": action, "payload": dict(payload)})
-        return {"so_token": "so_tok_1"}
+        return {
+            "so_token": {
+                "so": "so_tok_1",
+                "c": "c_shared_1",
+                "id": payload["device_id"],
+                "flow": payload["flow"],
+            }
+        }
 
     with patch("sentinel_quickjs.discover_sentinel_version", return_value="20260810913b"), \
          patch("sentinel_quickjs._ensure_sdk_file", return_value=Path("/tmp/fake_sdk.js")), \
@@ -896,8 +903,9 @@ def test_sentinel_proxy_fetch_helper_and_kwargs_forwarding():
             "did-1",
             flow="checkout_session_approval",
             page_url="https://chatgpt.com/checkout",
+            expected_c="c_shared_1",
         )
-        assert res1 == '{"so":"so_tok_1"}'
+        assert res1 == '{"so":"so_tok_1","c":"c_shared_1","id":"did-1","flow":"checkout_session_approval"}'
         assert captured[-1]["action"] == "observer"
         assert captured[-1]["payload"]["page_url"] == "https://chatgpt.com/checkout"
         assert captured[-1]["payload"]["proxy"] == "http://sess_u:sess_p@proxy.local:8080"
@@ -907,8 +915,9 @@ def test_sentinel_proxy_fetch_helper_and_kwargs_forwarding():
             "did-2",
             flow="checkout_session_approval",
             proxy="http://explicit:pw@other.local:9090",
+            expected_c="c_shared_1",
         )
-        assert res2 == '{"so":"so_tok_1"}'
+        assert res2 == '{"so":"so_tok_1","c":"c_shared_1","id":"did-2","flow":"checkout_session_approval"}'
         assert captured[-1]["payload"]["page_url"] == "https://chatgpt.com/"
         assert captured[-1]["payload"]["proxy"] == "http://explicit:pw@other.local:9090"
 

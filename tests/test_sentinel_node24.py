@@ -142,7 +142,14 @@ def test_sentinel_quickjs_forwards_ua_and_languages_to_all_actions():
             return {"request_p": "req_p_1"}
         if action == "solve":
             return {"final_p": "final_p_1", "t": None}
-        return {"so_token": "so_tok_1"}
+        return {
+            "so_token": {
+                "so": "so_tok_1",
+                "c": "c_tok",
+                "id": payload["device_id"],
+                "flow": payload["flow"],
+            }
+        }
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/136.0.7103.100 Safari/537.36"
     with patch("sentinel_quickjs.discover_sentinel_version", return_value="20260810913b"), \
@@ -167,8 +174,9 @@ def test_sentinel_quickjs_forwards_ua_and_languages_to_all_actions():
             user_agent=ua,
             language="en-IN",
             accept_language="en-IN,en;q=0.9,hi;q=0.8",
+            expected_c="c_tok",
         )
-        assert so_tok == '{"so":"so_tok_1"}'
+        assert so_tok == '{"so":"so_tok_1","c":"c_tok","id":"did-1","flow":"checkout_session_approval"}'
 
     assert [c["action"] for c in captured] == ["requirements", "solve", "observer"]
     for call in captured:
@@ -253,3 +261,229 @@ def test_sentinel_checkout_headers_and_approve_forward_ua_locale_through_quickjs
         legacy_hdrs = upi_link_service._sentinel_checkout_headers(fake_client, page_url="https://chatgpt.com/pay")
         assert legacy_hdrs["OpenAI-Sentinel-Token"] == '{"p":"legacy_p"}'
         assert legacy_calls == [(fake_client.session, "did-client-1", "chatgpt_checkout")]
+
+
+def test_solve_action_produces_same_challenge_so_token_in_node_vm():
+    """JS solve action returns both final_p and so_token from the same challenge when include_so_token=True."""
+    synthetic_sdk = (
+        "var SentinelSDK=function(t){"
+        "function E(){}"
+        "E.prototype.getRequirementsToken=async function(){return 'req_p_node';};"
+        "E.prototype.getEnforcementToken=async function(ch){return 'enf_'+ch.token;};"
+        "async function soSnap(ch,dx){return 'snap_'+ch.token+'_'+dx;}"
+        "async function helper(ch){if(!ch.snapshot_dx)return null;try{return await soSnap(ch,ch.snapshot_dx)}catch(e){return null}}"
+        "var P=new E;"
+        "async function tok(f){return 'tok:'+f;}"
+        "return t.token=tok,t}({});"
+    )
+    script_path = sentinel_quickjs._quickjs_script_path()
+    with tempfile.TemporaryDirectory() as tmp:
+        sdk_file = Path(tmp) / "sdk.js"
+        sdk_file.write_text(synthetic_sdk, encoding="utf-8")
+
+        solve_out = sentinel_quickjs._run_quickjs_action(
+            action="solve",
+            sdk_file=sdk_file,
+            quickjs_script=script_path,
+            payload={
+                "device_id": "dev-so-1",
+                "flow": "authorize_continue",
+                "request_p": "req_p_node",
+                "challenge": {
+                    "token": "c_same_123",
+                    "session_observer": {"snapshot_dx": "dx_so_99"},
+                },
+                "include_so_token": True,
+            },
+            timeout_ms=10000,
+        )
+        assert solve_out["final_p"] == "enf_c_same_123"
+        assert solve_out["so_token"] == "snap_c_same_123_dx_so_99"
+
+        # Without include_so_token, solve must omit so_token
+        solve_no_so = sentinel_quickjs._run_quickjs_action(
+            action="solve",
+            sdk_file=sdk_file,
+            quickjs_script=script_path,
+            payload={
+                "device_id": "dev-so-1",
+                "flow": "authorize_continue",
+                "request_p": "req_p_node",
+                "challenge": {
+                    "token": "c_same_123",
+                    "session_observer": {"snapshot_dx": "dx_so_99"},
+                },
+                "include_so_token": False,
+            },
+            timeout_ms=10000,
+        )
+        assert "so_token" not in solve_no_so
+
+
+def test_sentinel_context_uses_single_challenge_and_validates_so_matching():
+    """get_sentinel_context_via_quickjs must share one challenge for primary+SO and omit mismatched SO."""
+    actions: list[str] = []
+    challenge_calls: list[dict] = []
+
+    def _fake_challenge(session, **kwargs):
+        challenge_calls.append(kwargs)
+        sentinel_quickjs._set_last_oai_sc("sc_single_1")
+        return {"token": "c_shared_42", "session_observer": {"snapshot_dx": "dx1"}}
+
+    def _fake_run_matching(*, action, sdk_file, quickjs_script, payload, timeout_ms):
+        actions.append(action)
+        if action == "requirements":
+            return {"request_p": "req_p_1"}
+        if action == "solve":
+            assert payload["include_so_token"] is True
+            assert payload["flow"] == "oauth_create_account"
+            return {"final_p": "final_p_1", "t": None, "so_token": "snap_proof_1"}
+        raise AssertionError(f"unexpected action {action}")
+
+    with patch("sentinel_quickjs.discover_sentinel_version", return_value="20260810913b"), \
+         patch("sentinel_quickjs._ensure_sdk_file", return_value=Path("/tmp/fake_sdk.js")), \
+         patch("sentinel_quickjs._fetch_sentinel_challenge", side_effect=_fake_challenge), \
+         patch("sentinel_quickjs._run_quickjs_action", side_effect=_fake_run_matching):
+        ctx = sentinel_quickjs.get_sentinel_context_via_quickjs(
+            object(),
+            "did-match-1",
+            flow="oauth_create_account",
+            page_url="https://auth.openai.com/about-you",
+            include_so_token=True,
+        )
+
+    assert len(challenge_calls) == 1
+    assert actions == ["requirements", "solve"]
+    assert ctx["oai_sc"] == "sc_single_1"
+    prim = json.loads(ctx["token"])
+    so = json.loads(ctx["so_token"])
+    assert prim == {"p": "final_p_1", "t": None, "c": "c_shared_42", "id": "did-match-1", "flow": "oauth_create_account"}
+    assert so == {"so": "snap_proof_1", "c": "c_shared_42", "id": "did-match-1", "flow": "oauth_create_account"}
+    assert sentinel_quickjs.so_token_matches_primary(ctx["token"], ctx["so_token"]) is True
+
+    # Mismatched c/id/flow or missing SO must omit so_token (None) without running observer
+    for bad_so in (
+        None,
+        {"so": "x"},  # missing c/id/flow
+        {"so": "x", "c": "other_c", "id": "did-match-1", "flow": "oauth_create_account"},
+        {"so": "x", "c": "c_shared_42", "id": "other_id", "flow": "oauth_create_account"},
+        {"so": "x", "c": "c_shared_42", "id": "did-match-1", "flow": "other_flow"},
+    ):
+        def _fake_run_bad(*, action, sdk_file, quickjs_script, payload, timeout_ms, _bad=bad_so):
+            if action == "requirements":
+                return {"request_p": "req_p_1"}
+            if action == "solve":
+                out = {"final_p": "final_p_1", "t": None}
+                if _bad is not None:
+                    out["so_token"] = _bad
+                return out
+            raise AssertionError(f"observer must not run as fallback: {action}")
+
+        with patch("sentinel_quickjs.discover_sentinel_version", return_value="20260810913b"), \
+             patch("sentinel_quickjs._ensure_sdk_file", return_value=Path("/tmp/fake_sdk.js")), \
+             patch("sentinel_quickjs._fetch_sentinel_challenge", side_effect=_fake_challenge), \
+             patch("sentinel_quickjs._run_quickjs_action", side_effect=_fake_run_bad):
+            ctx_bad = sentinel_quickjs.get_sentinel_context_via_quickjs(
+                object(),
+                "did-match-1",
+                flow="oauth_create_account",
+                include_so_token=True,
+            )
+            assert ctx_bad["token"] is not None
+            assert ctx_bad["so_token"] is None
+
+
+def test_so_token_normalization_and_sdk_html_validation():
+    assert sentinel_quickjs._normalize_so_token("bare_so_without_context") is None
+    assert sentinel_quickjs._normalize_so_token('{"so":"only_so"}') is None
+    assert sentinel_quickjs.so_token_matches_primary(
+        '{"p":"1","c":"c1","id":"d1","flow":"f1"}',
+        '{"so":"s1","c":"c1","id":"d1","flow":"f1"}',
+    ) is True
+    assert sentinel_quickjs.so_token_matches_primary(
+        '{"p":"1","c":"c1","id":"d1","flow":"f1"}',
+        '{"so":"s1","c":"c2","id":"d1","flow":"f1"}',
+    ) is False
+    assert sentinel_quickjs.so_token_matches_primary(
+        '{"p":"1"}',
+        '{"so":"s1","c":"c1","id":"d1","flow":"f1"}',
+    ) is False
+
+    # SDK validation rejects HTML challenge/error pages and accepts JS
+    assert sentinel_quickjs._looks_like_js_sdk(b"<!DOCTYPE html><html>Just a moment...</html>") is False
+    assert sentinel_quickjs._looks_like_js_sdk(b"  <html><body>403</body></html>") is False
+    assert sentinel_quickjs._looks_like_js_sdk(b"var SentinelSDK=function(t){return t}({});") is True
+
+
+def test_sentinel_req_and_sdk_download_forward_headers_and_proxy(tmp_path, monkeypatch):
+    seen_posts: list[dict] = []
+    seen_gets: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, status_code=200, *, text="", content=b"", json_data=None, headers=None):
+            self.status_code = status_code
+            self.text = text
+            self.content = content or text.encode("utf-8")
+            self._json = json_data
+            self.headers = headers or {}
+
+        def json(self):
+            return self._json
+
+    class _FakeSession:
+        proxies = {"https": "http://u:p@proxy.local:8080"}
+        headers = {"User-Agent": "Mozilla/5.0 SessionUA Chrome/136"}
+
+        def get(self, url, headers=None, proxies=None, timeout=10):
+            seen_gets.append({"url": url, "headers": dict(headers or {}), "proxies": proxies})
+            if "frame.html" in url:
+                return _FakeResp(200, text='<script src="/sentinel/abcdef123456/sdk.js"></script>')
+            return _FakeResp(200, content=b"var SentinelSDK=function(t){return t}({});")
+
+        def post(self, url, data=None, headers=None, proxies=None, timeout=10):
+            seen_posts.append({"url": url, "headers": dict(headers or {}), "proxies": proxies, "data": data})
+            return _FakeResp(200, json_data={"token": "c_hdr_1"}, headers={"set-cookie": "oai-sc=sc_val_9; Path=/"})
+
+    monkeypatch.setattr(sentinel_quickjs.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(sentinel_quickjs, "_CACHED_SENTINEL_VERSION", None)
+
+    sess = _FakeSession()
+    ver = sentinel_quickjs.discover_sentinel_version(
+        force_refresh=True,
+        session=sess,
+        accept_language="en-ID,id;q=0.9",
+    )
+    assert ver == "abcdef123456"
+    assert seen_gets[0]["headers"]["User-Agent"] == "Mozilla/5.0 SessionUA Chrome/136"
+    assert seen_gets[0]["headers"]["Accept-Language"] == "en-ID,id;q=0.9"
+    assert seen_gets[0]["proxies"] == {"http": "http://u:p@proxy.local:8080", "https": "http://u:p@proxy.local:8080"}
+
+    # Pre-seed corrupted HTML cache and confirm _ensure_sdk_file replaces it with real JS
+    bad_cache = tmp_path / "openai-sentinel-demo" / ver / "sdk.js"
+    bad_cache.parent.mkdir(parents=True, exist_ok=True)
+    bad_cache.write_text("<!DOCTYPE html><html>blocked</html>", encoding="utf-8")
+
+    sdk_path = sentinel_quickjs._ensure_sdk_file(
+        sess,
+        10000,
+        version=ver,
+        accept_language="en-ID,id;q=0.9",
+    )
+    assert sdk_path == bad_cache
+    assert sdk_path.read_text(encoding="utf-8").startswith("var SentinelSDK=")
+    assert seen_gets[1]["headers"]["accept-language"] == "en-ID,id;q=0.9"
+    assert seen_gets[1]["headers"]["user-agent"] == "Mozilla/5.0 SessionUA Chrome/136"
+
+    ch = sentinel_quickjs._fetch_sentinel_challenge(
+        sess,
+        device_id="did-req-1",
+        flow="authorize_continue",
+        request_p="req_p_9",
+        timeout_ms=10000,
+        version=ver,
+        accept_language="en-ID,id;q=0.9",
+    )
+    assert ch["token"] == "c_hdr_1"
+    assert seen_posts[0]["headers"]["accept-language"] == "en-ID,id;q=0.9"
+    assert seen_posts[0]["headers"]["user-agent"] == "Mozilla/5.0 SessionUA Chrome/136"
+    assert seen_posts[0]["proxies"] == {"http": "http://u:p@proxy.local:8080", "https": "http://u:p@proxy.local:8080"}

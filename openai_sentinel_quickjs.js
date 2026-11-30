@@ -519,7 +519,46 @@ async function run(payload, sdkSource) {
       dx && globalThis.SentinelSDK && typeof globalThis.SentinelSDK.__debug_n === "function"
         ? await globalThis.SentinelSDK.__debug_n(challenge, dx)
         : null;
-    return { final_p: finalP, t: tValue };
+    const result = { final_p: finalP, t: tValue };
+    if (payload.include_so_token) {
+      let soVal = null;
+      try {
+        const soCfg =
+          (challenge && typeof challenge.session_observer === "object" && challenge.session_observer) ||
+          (challenge && typeof challenge.so === "object" && challenge.so) ||
+          null;
+        const snapDx = (soCfg && soCfg.snapshot_dx) || (challenge && challenge.snapshot_dx) || null;
+        if (globalThis.SentinelSDK && typeof globalThis.SentinelSDK.__debug_soCollect === "function") {
+          try {
+            globalThis.SentinelSDK.__debug_soCollect(challenge, soCfg || challenge);
+          } catch (_collectErr) {
+            // collector hook is best-effort
+          }
+        }
+        if (snapDx && globalThis.SentinelSDK && typeof globalThis.SentinelSDK.__debug_soSnap === "function") {
+          try {
+            soVal = await globalThis.SentinelSDK.__debug_soSnap(challenge, snapDx);
+          } catch (_snapErr) {
+            soVal = null;
+          }
+          if (!soVal) {
+            try {
+              soVal = await globalThis.SentinelSDK.__debug_soSnap(snapDx);
+            } catch (_snapErr2) {
+              soVal = null;
+            }
+          }
+        } else if (globalThis.__debugP && typeof globalThis.__debugP.getSessionObserverToken === "function") {
+          soVal = await globalThis.__debugP.getSessionObserverToken(challenge);
+        }
+      } catch (_soErr) {
+        soVal = null;
+      }
+      if (soVal) {
+        result.so_token = soVal;
+      }
+    }
+    return result;
   }
 
   if (payload.action === "observer" || payload.action === "token") {

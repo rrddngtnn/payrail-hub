@@ -63,6 +63,15 @@ def _get_last_oai_sc() -> str:
     return str(getattr(_THREAD_STATE, "last_oai_sc", "") or "").strip()
 
 
+def _set_last_so_token(value: Optional[str]) -> None:
+    _THREAD_STATE.last_so_token = str(value or "").strip() or None
+
+
+def _get_last_so_token() -> Optional[str]:
+    val = getattr(_THREAD_STATE, "last_so_token", None)
+    return str(val).strip() if val else None
+
+
 def _extract_oai_sc_from_response(resp: Any) -> str:
     """Extract `oai-sc` cookie value from Set-Cookie response headers or response cookies."""
     headers = getattr(resp, "headers", None)
@@ -128,11 +137,140 @@ def __getattr__(name: str) -> str:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def discover_sentinel_version(*, force_refresh: bool = False, timeout: float = 5.0) -> str:
+def _looks_like_js_sdk(content: bytes) -> bool:
+    """Reject empty payloads and HTML/XML error or challenge pages masquerading as sdk.js."""
+    if not content:
+        return False
+    head = content[:2048].decode("utf-8", errors="ignore").lstrip()
+    if not head:
+        return False
+    lower_head = head.lower()
+    if lower_head.startswith(("<!doctype", "<html", "<head", "<body", "<script", "<?xml", "<")):
+        return False
+    if "<html" in lower_head[:512] or "<!doctype html" in lower_head[:512]:
+        return False
+    return True
+
+
+def _extract_session_user_agent(session: Any, user_agent: str = "") -> str:
+    explicit = str(user_agent or "").strip()
+    if explicit:
+        return explicit
+    headers = getattr(session, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        try:
+            for key in ("User-Agent", "user-agent"):
+                val = str(headers.get(key) or "").strip()
+                if val:
+                    return val
+        except Exception:
+            pass
+    return ""
+
+
+def _normalize_so_token(
+    raw_so: Any,
+    *,
+    expected_c: str = "",
+    expected_id: str = "",
+    expected_flow: str = "",
+) -> Optional[str]:
+    """Validate and normalize OpenAI-Sentinel-SO-Token, requiring c, id, and flow."""
+    if not raw_so:
+        return None
+    exp_c = str(expected_c or "").strip()
+    exp_id = str(expected_id or "").strip()
+    exp_flow = str(expected_flow or "").strip()
+
+    obj: Optional[dict[str, Any]] = None
+    if isinstance(raw_so, dict):
+        obj = dict(raw_so)
+    else:
+        text = str(raw_so).strip()
+        if not text:
+            return None
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                return None
+            if not isinstance(parsed, dict):
+                return None
+            obj = dict(parsed)
+        else:
+            # Plain snapshot proof from a same-challenge JS solve: bind to c/id/flow only when all three exist.
+            if not (exp_c and exp_id and exp_flow):
+                return None
+            obj = {"so": text, "c": exp_c, "id": exp_id, "flow": exp_flow}
+
+    c_val = str(obj.get("c") or "").strip()
+    id_val = str(obj.get("id") or "").strip()
+    flow_val = str(obj.get("flow") or "").strip()
+    if not (c_val and id_val and flow_val):
+        return None
+    if exp_c and c_val != exp_c:
+        return None
+    if exp_id and id_val != exp_id:
+        return None
+    if exp_flow and flow_val != exp_flow:
+        return None
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+def so_token_matches_primary(primary_token: str, so_token: str) -> bool:
+    """Return True only if so_token has non-empty c/id/flow matching primary_token."""
+    if not so_token:
+        return False
+    try:
+        so_obj = json.loads(so_token) if isinstance(so_token, str) else so_token
+    except Exception:
+        return False
+    if not isinstance(so_obj, dict):
+        return False
+    so_c = str(so_obj.get("c") or "").strip()
+    so_id = str(so_obj.get("id") or "").strip()
+    so_flow = str(so_obj.get("flow") or "").strip()
+    if not (so_c and so_id and so_flow):
+        return False
+    if not primary_token:
+        return True
+    try:
+        prim_obj = json.loads(primary_token) if isinstance(primary_token, str) else primary_token
+    except Exception:
+        return False
+    if not isinstance(prim_obj, dict):
+        return False
+    prim_c = str(prim_obj.get("c") or "").strip()
+    prim_id = str(prim_obj.get("id") or "").strip()
+    prim_flow = str(prim_obj.get("flow") or "").strip()
+    if not (prim_c and prim_id and prim_flow):
+        return False
+    return so_c == prim_c and so_id == prim_id and so_flow == prim_flow
+
+
+def _session_request(session: Any, method: str, url: str, *, proxies: Optional[dict[str, str]] = None, **kwargs: Any) -> Any:
+    fn = getattr(session, method.lower())
+    if proxies:
+        try:
+            return fn(url, proxies=proxies, **kwargs)
+        except TypeError:
+            pass
+    return fn(url, **kwargs)
+
+
+def discover_sentinel_version(
+    *,
+    force_refresh: bool = False,
+    timeout: float = 5.0,
+    session: Any = None,
+    proxy: str = "",
+    user_agent: str = "",
+    accept_language: str = "",
+) -> str:
     """Auto-discover live Sentinel SDK version from frame.html with per-process cache.
 
-    Respects PAYRAIL_SENTINEL_VERSION env override. Falls back to DEFAULT_SENTINEL_VERSION
-    on any network or parse failure (offline-safe).
+    Respects PAYRAIL_SENTINEL_VERSION env override. Uses the caller's session/proxy/UA
+    when available, falling back to DEFAULT_SENTINEL_VERSION on any error (offline-safe).
     """
     global _CACHED_SENTINEL_VERSION
     env_ver = (os.environ.get("PAYRAIL_SENTINEL_VERSION") or "").strip()
@@ -140,17 +278,42 @@ def discover_sentinel_version(*, force_refresh: bool = False, timeout: float = 5
         return env_ver
     if _CACHED_SENTINEL_VERSION and not force_refresh:
         return _CACHED_SENTINEL_VERSION
+    resolved_ua = _extract_session_user_agent(session, user_agent) or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    resolved_al = str(accept_language or "").strip() or "en-US,en;q=0.9"
+    effective_proxy = _extract_session_proxy(session, proxy)
+    headers = {
+        "User-Agent": resolved_ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": resolved_al,
+    }
     try:
-        req = urllib.request.Request(
-            SENTINEL_FRAME_URL,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Accept": "text/html,*/*;q=0.8",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(256 * 1024)
-        html = raw.decode("utf-8", errors="ignore")
+        html = ""
+        if session is not None and hasattr(session, "get"):
+            resp = _session_request(
+                session,
+                "get",
+                SENTINEL_FRAME_URL,
+                headers=headers,
+                proxies={"http": effective_proxy, "https": effective_proxy} if effective_proxy else None,
+                timeout=timeout,
+            )
+            if getattr(resp, "status_code", 0) == 200:
+                html = str(getattr(resp, "text", "") or "")
+        else:
+            req = urllib.request.Request(SENTINEL_FRAME_URL, headers=headers)
+            if effective_proxy:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": effective_proxy, "https": effective_proxy})
+                )
+                with opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read(256 * 1024)
+            else:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read(256 * 1024)
+            html = raw.decode("utf-8", errors="ignore")
         match = _SENTINEL_VERSION_RE.search(html)
         if match:
             _CACHED_SENTINEL_VERSION = match.group(1)
@@ -186,26 +349,65 @@ def _quickjs_script_path() -> Path:
     return Path(__file__).resolve().parent / "openai_sentinel_quickjs.js"
 
 
-def _ensure_sdk_file(session: Any, timeout_ms: int, *, version: Optional[str] = None) -> Path:
-    """Download OpenAI's actual sdk.js to /tmp cache (one-shot per version)."""
-    ver = (version or discover_sentinel_version()).strip() or DEFAULT_SENTINEL_VERSION
+def _ensure_sdk_file(
+    session: Any,
+    timeout_ms: int,
+    *,
+    version: Optional[str] = None,
+    proxy: str = "",
+    user_agent: str = "",
+    accept_language: str = "",
+) -> Path:
+    """Download OpenAI's actual sdk.js to /tmp cache (one-shot per version).
+
+    Validates cached and freshly downloaded bytes look like JavaScript (not an
+    HTML challenge/error page) before reusing or saving.
+    """
+    effective_proxy = _extract_session_proxy(session, proxy)
+    resolved_ua = _extract_session_user_agent(session, user_agent)
+    resolved_al = str(accept_language or "").strip() or "en-US,en;q=0.9"
+    ver = (
+        version
+        or discover_sentinel_version(
+            session=session,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
+        )
+    ).strip() or DEFAULT_SENTINEL_VERSION
     sdk_url = f"https://sentinel.openai.com/sentinel/{ver}/sdk.js"
     cache_dir = Path(tempfile.gettempdir()) / "openai-sentinel-demo" / ver
     cache_dir.mkdir(parents=True, exist_ok=True)
     sdk_file = cache_dir / "sdk.js"
     if sdk_file.exists() and sdk_file.stat().st_size > 0:
-        return sdk_file
+        try:
+            cached_bytes = sdk_file.read_bytes()
+        except Exception:
+            cached_bytes = b""
+        if _looks_like_js_sdk(cached_bytes):
+            return sdk_file
+        try:
+            sdk_file.unlink()
+        except OSError:
+            pass
 
-    resp = session.get(
+    headers = {
+        "accept": "*/*",
+        "accept-language": resolved_al,
+        "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={ver}",
+        "sec-fetch-dest": "script",
+        "sec-fetch-mode": "no-cors",
+        "sec-fetch-site": "same-site",
+    }
+    if resolved_ua:
+        headers["user-agent"] = resolved_ua
+
+    resp = _session_request(
+        session,
+        "get",
         sdk_url,
-        headers={
-            "accept": "*/*",
-            "accept-language": "en-US,en;q=0.9",
-            "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={ver}",
-            "sec-fetch-dest": "script",
-            "sec-fetch-mode": "no-cors",
-            "sec-fetch-site": "same-site",
-        },
+        headers=headers,
+        proxies={"http": effective_proxy, "https": effective_proxy} if effective_proxy else None,
         timeout=max(10, int(timeout_ms / 1000)),
     )
     if getattr(resp, "status_code", 0) != 200:
@@ -213,6 +415,8 @@ def _ensure_sdk_file(session: Any, timeout_ms: int, *, version: Optional[str] = 
     content = getattr(resp, "content", b"") or (resp.text or "").encode()
     if not content:
         raise RuntimeError("Failed to download sdk.js: empty response")
+    if not _looks_like_js_sdk(content):
+        raise RuntimeError("Failed to download sdk.js: response looks like HTML instead of JS")
     sdk_file.write_bytes(content)
     return sdk_file
 
@@ -527,23 +731,43 @@ def _fetch_sentinel_challenge(
     request_p: str,
     timeout_ms: int,
     version: Optional[str] = None,
+    proxy: str = "",
+    user_agent: str = "",
+    accept_language: str = "",
 ) -> dict:
-    ver = (version or discover_sentinel_version()).strip() or DEFAULT_SENTINEL_VERSION
+    effective_proxy = _extract_session_proxy(session, proxy)
+    resolved_ua = _extract_session_user_agent(session, user_agent)
+    resolved_al = str(accept_language or "").strip() or "en-US,en;q=0.9"
+    ver = (
+        version
+        or discover_sentinel_version(
+            session=session,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
+        )
+    ).strip() or DEFAULT_SENTINEL_VERSION
     body = {"p": request_p, "id": device_id, "flow": flow}
-    resp = session.post(
+    headers = {
+        "origin": "https://sentinel.openai.com",
+        "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={ver}",
+        "content-type": "text/plain;charset=UTF-8",
+        "accept": "*/*",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": resolved_al,
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+    }
+    if resolved_ua:
+        headers["user-agent"] = resolved_ua
+    resp = _session_request(
+        session,
+        "post",
         SENTINEL_REQ_URL,
         data=json.dumps(body, separators=(",", ":")),
-        headers={
-            "origin": "https://sentinel.openai.com",
-            "referer": f"https://sentinel.openai.com/backend-api/sentinel/frame.html?sv={ver}",
-            "content-type": "text/plain;charset=UTF-8",
-            "accept": "*/*",
-            "accept-encoding": "gzip, deflate, br, zstd",
-            "accept-language": "en-US,en;q=0.9",
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "same-origin",
-        },
+        headers=headers,
+        proxies={"http": effective_proxy, "https": effective_proxy} if effective_proxy else None,
         timeout=max(10, int(timeout_ms / 1000)),
     )
     if getattr(resp, "status_code", 0) != 200:
@@ -606,13 +830,17 @@ def get_sentinel_token_via_quickjs(
     language: str = "",
     languages: Optional[list[str]] = None,
     accept_language: str = "",
+    include_so_token: bool = False,
 ) -> Optional[str]:
     """Try the QuickJS path. Return JSON string on success, None on any failure.
 
-    Caller is expected to fall back to pure-Python sentinel on None.
+    When ``include_so_token=True``, requests SO proof from the same ``solve`` call
+    against the same ``/sentinel/req`` challenge (c/id/flow) and stores it in
+    thread-local state for ``get_sentinel_context_via_quickjs``.
     """
     log = log or (lambda m: logger.info(m))
     _set_last_oai_sc("")
+    _set_last_so_token(None)
     quickjs_script = _quickjs_script_path()
     if not quickjs_script.exists():
         log(f"Sentinel QuickJS script not found: {quickjs_script}")
@@ -621,7 +849,8 @@ def get_sentinel_token_via_quickjs(
     did = str(device_id or uuid.uuid4())
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
     effective_proxy = _extract_session_proxy(session, proxy)
-    resolved_ua = str(user_agent or "").strip()
+    resolved_ua = _extract_session_user_agent(session, user_agent)
+    resolved_al = str(accept_language or "").strip() or "en-US,en;q=0.9"
     resolved_lang, resolved_languages = _resolve_languages(
         language=language,
         accept_language=accept_language,
@@ -633,8 +862,20 @@ def get_sentinel_token_via_quickjs(
         def _rem_ms() -> int:
             return max(1000, int((deadline - time.monotonic()) * 1000))
 
-        ver = discover_sentinel_version()
-        sdk_file = _ensure_sdk_file(session, _rem_ms(), version=ver)
+        ver = discover_sentinel_version(
+            session=session,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
+        )
+        sdk_file = _ensure_sdk_file(
+            session,
+            _rem_ms(),
+            version=ver,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
+        )
 
         req_payload: dict[str, Any] = {
             "device_id": did,
@@ -665,7 +906,15 @@ def get_sentinel_token_via_quickjs(
             log("Sentinel QuickJS failed: deadline exceeded before challenge")
             return None
         challenge = _fetch_sentinel_challenge(
-            session, device_id=did, flow=flow, request_p=request_p, timeout_ms=_rem_ms(), version=ver,
+            session,
+            device_id=did,
+            flow=flow,
+            request_p=request_p,
+            timeout_ms=_rem_ms(),
+            version=ver,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
         )
         c_value = str(challenge.get("token") or "").strip()
         if not c_value:
@@ -677,10 +926,12 @@ def get_sentinel_token_via_quickjs(
             return None
         solve_payload: dict[str, Any] = {
             "device_id": did,
+            "flow": flow,
             "request_p": request_p,
             "challenge": challenge,
             "page_url": resolved_page_url,
             "sentinel_version": ver,
+            "include_so_token": bool(include_so_token),
         }
         if effective_proxy:
             solve_payload["proxy"] = effective_proxy
@@ -710,6 +961,15 @@ def get_sentinel_token_via_quickjs(
             log("Sentinel QuickJS failed: solve did not return a valid t")
             return None
 
+        if include_so_token:
+            so_normalized = _normalize_so_token(
+                solved.get("so_token"),
+                expected_c=c_value,
+                expected_id=did,
+                expected_flow=flow,
+            )
+            _set_last_so_token(so_normalized)
+
         token = json.dumps(
             {"p": final_p, "t": t_value, "c": c_value, "id": did, "flow": flow},
             separators=(",", ":"),
@@ -735,28 +995,64 @@ def get_sentinel_so_token_via_quickjs(
     language: str = "",
     languages: Optional[list[str]] = None,
     accept_language: str = "",
+    expected_c: str = "",
+    primary_token: str = "",
 ) -> Optional[str]:
-    """Generate OpenAI-Sentinel-SO-Token via the SDK's `observer` action."""
+    """Generate OpenAI-Sentinel-SO-Token via the SDK's `observer` action.
+
+    Requires non-empty ``c``, ``id``, and ``flow`` (matching ``primary_token`` /
+    ``expected_c`` when supplied); returns None rather than emitting an
+    incomplete or mismatched SO token.
+    """
     log = log or (lambda m: logger.info(m))
     quickjs_script = _quickjs_script_path()
     if not quickjs_script.exists():
         return None
 
     did = str(device_id or uuid.uuid4())
+    exp_c = str(expected_c or "").strip()
+    exp_id = did
+    exp_flow = str(flow or "").strip()
+    if primary_token:
+        try:
+            prim_obj = json.loads(primary_token)
+            if isinstance(prim_obj, dict):
+                if not exp_c:
+                    exp_c = str(prim_obj.get("c") or "").strip()
+                if prim_obj.get("id"):
+                    exp_id = str(prim_obj.get("id") or "").strip()
+                if prim_obj.get("flow"):
+                    exp_flow = str(prim_obj.get("flow") or "").strip()
+        except Exception:
+            pass
+
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
     effective_proxy = _extract_session_proxy(session, proxy)
-    resolved_ua = str(user_agent or "").strip()
+    resolved_ua = _extract_session_user_agent(session, user_agent)
+    resolved_al = str(accept_language or "").strip() or "en-US,en;q=0.9"
     resolved_lang, resolved_languages = _resolve_languages(
         language=language,
         accept_language=accept_language,
         languages=languages,
     )
     try:
-        ver = discover_sentinel_version()
-        sdk_file = _ensure_sdk_file(session, timeout_ms, version=ver)
+        ver = discover_sentinel_version(
+            session=session,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
+        )
+        sdk_file = _ensure_sdk_file(
+            session,
+            timeout_ms,
+            version=ver,
+            proxy=effective_proxy,
+            user_agent=resolved_ua,
+            accept_language=resolved_al,
+        )
         obs_payload: dict[str, Any] = {
             "device_id": did,
-            "flow": flow,
+            "flow": exp_flow or flow,
             "page_url": resolved_page_url,
             "sentinel_version": ver,
         }
@@ -776,16 +1072,12 @@ def get_sentinel_so_token_via_quickjs(
             timeout_ms=timeout_ms,
         )
         raw_so = out.get("so_token")
-        if not raw_so:
-            return None
-        if isinstance(raw_so, dict):
-            return json.dumps(raw_so, separators=(",", ":"), ensure_ascii=False)
-        text = str(raw_so).strip()
-        if not text:
-            return None
-        if text.startswith("{"):
-            return text
-        return json.dumps({"so": text}, separators=(",", ":"), ensure_ascii=False)
+        return _normalize_so_token(
+            raw_so,
+            expected_c=exp_c,
+            expected_id=exp_id,
+            expected_flow=exp_flow,
+        )
     except Exception as e:
         log(f"Sentinel SO QuickJS exception: {e}")
         return None
@@ -806,45 +1098,51 @@ def get_sentinel_context_via_quickjs(
     accept_language: str = "",
     include_so_token: bool = False,
 ) -> dict[str, Any]:
-    """Generate primary Sentinel token, optional secondary SO token, and captured `oai-sc` cookie.
+    """Generate primary Sentinel token, optional same-challenge SO token, and captured `oai-sc` cookie.
 
     Returns a dict containing at least `token`, `so_token`, `oai_sc`, `flow`, and `page_url`.
+    SO token is only emitted when generated from the same `/sentinel/req` challenge
+    and verified to share non-empty `c`, `id`, and `flow` with the primary token.
     """
     resolved_page_url = str(page_url or "").strip() or "https://chatgpt.com/"
-    deadline = time.monotonic() + max(1.0, float(timeout_ms) / 1000.0)
     _set_last_oai_sc("")
+    _set_last_so_token(None)
     try:
-        token = get_sentinel_token_via_quickjs(
-            session,
-            device_id,
-            flow=flow,
-            timeout_ms=timeout_ms,
-            log=log,
-            page_url=resolved_page_url,
-            proxy=proxy,
-            user_agent=user_agent,
-            language=language,
-            languages=languages,
-            accept_language=accept_language,
-        )
+        try:
+            token = get_sentinel_token_via_quickjs(
+                session,
+                device_id,
+                flow=flow,
+                timeout_ms=timeout_ms,
+                log=log,
+                page_url=resolved_page_url,
+                proxy=proxy,
+                user_agent=user_agent,
+                language=language,
+                languages=languages,
+                accept_language=accept_language,
+                include_so_token=include_so_token,
+            )
+        except TypeError:
+            token = get_sentinel_token_via_quickjs(
+                session,
+                device_id,
+                flow=flow,
+                timeout_ms=timeout_ms,
+                log=log,
+                page_url=resolved_page_url,
+                proxy=proxy,
+                user_agent=user_agent,
+                language=language,
+                languages=languages,
+                accept_language=accept_language,
+            )
         oai_sc = _get_last_oai_sc()
         so_token: Optional[str] = None
         if include_so_token and token:
-            remaining_ms = int((deadline - time.monotonic()) * 1000)
-            if remaining_ms >= 2000:
-                so_token = get_sentinel_so_token_via_quickjs(
-                    session,
-                    device_id,
-                    flow=flow,
-                    timeout_ms=min(remaining_ms, 30000),
-                    log=log,
-                    page_url=resolved_page_url,
-                    proxy=proxy,
-                    user_agent=user_agent,
-                    language=language,
-                    languages=languages,
-                    accept_language=accept_language,
-                )
+            candidate_so = _get_last_so_token()
+            if candidate_so and so_token_matches_primary(token, candidate_so):
+                so_token = candidate_so
         return {
             "token": token,
             "so_token": so_token,
@@ -854,3 +1152,4 @@ def get_sentinel_context_via_quickjs(
         }
     finally:
         _set_last_oai_sc("")
+        _set_last_so_token(None)
