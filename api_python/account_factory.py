@@ -15,6 +15,7 @@ import re
 import string
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timezone
 from email import policy
@@ -24,10 +25,14 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 try:  # package import
+    from . import config as app_config
     from .mail_providers import MailboxHandle, NormalizedMessage, get_adapter
+    from .node_forwarder import NodeForwarder
     from .session_auth import SESSION_COOKIE_NAMES, _reassemble_chunked_session_cookies
 except ImportError:  # flat import
+    import config as app_config  # type: ignore[no-redef]
     from mail_providers import MailboxHandle, NormalizedMessage, get_adapter
+    from node_forwarder import NodeForwarder
     from session_auth import SESSION_COOKIE_NAMES, _reassemble_chunked_session_cookies
 
 AUTH_ORIGIN = "https://auth.openai.com"
@@ -1205,6 +1210,339 @@ def _is_passwordless_disabled_response(resp: Any) -> bool:
     return False
 
 
+def _is_auth_openai_host(host: str) -> bool:
+    return str(host or "").strip().lower().rstrip(".") == "auth.openai.com"
+
+
+def _sanitize_url_for_diag(url: str) -> str:
+    """Strip query/fragment/userinfo from a URL before logging diagnostics."""
+    parsed = urlparse(str(url or "").strip())
+    if not parsed.scheme or not parsed.hostname:
+        return str(url or "").split("?", 1)[0].split("#", 1)[0]
+    netloc = parsed.hostname
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunparse((parsed.scheme, netloc, parsed.path or "/", "", "", ""))
+
+
+def _is_node_forward_auth_enabled() -> bool:
+    return bool(app_config.node_forward_auth())
+
+
+def _extract_session_cookies_dict(session: Any) -> dict[str, str]:
+    """Read cookies relevant to auth.openai.com from a curl_cffi/requests-like session."""
+    cookies_obj = getattr(session, "cookies", None)
+    if cookies_obj is None:
+        return {}
+    out: dict[str, str] = {}
+    raw_jar = getattr(cookies_obj, "jar", None)
+    if raw_jar is not None:
+        broad: dict[str, str] = {}
+        exact: dict[str, str] = {}
+        for cookie in raw_jar:
+            name = str(getattr(cookie, "name", "") or "").strip()
+            val = getattr(cookie, "value", None)
+            if not name or val is None:
+                continue
+            domain = str(getattr(cookie, "domain", "") or "").strip().lower().lstrip(".")
+            if domain and domain not in ("auth.openai.com", "openai.com"):
+                continue
+            if domain == "auth.openai.com":
+                exact[name] = str(val)
+            else:
+                broad[name] = str(val)
+        out.update(broad)
+        out.update(exact)
+        return out
+    if hasattr(cookies_obj, "items"):
+        try:
+            for name, val in cookies_obj.items():
+                cname = str(name or "").strip()
+                if cname and val is not None:
+                    out[cname] = str(val)
+            return out
+        except Exception:
+            pass
+    try:
+        for cookie in cookies_obj:
+            name = str(getattr(cookie, "name", "") or "").strip()
+            val = getattr(cookie, "value", None)
+            if name and val is not None:
+                out[name] = str(val)
+    except Exception:
+        pass
+    return out
+
+
+def _sync_session_cookies_to_forwarder(session: Any, forwarder: NodeForwarder) -> None:
+    """Push any new or updated auth-relevant cookies from ``session`` into ``forwarder``."""
+    session_cookies = _extract_session_cookies_dict(session)
+    if not session_cookies:
+        return
+    current_jar = forwarder.jar
+    for name, val in session_cookies.items():
+        if current_jar.get(name) != val:
+            forwarder.set_cookie(name, val)
+
+
+def _sync_forwarder_cookies_to_session(forwarder: NodeForwarder, session: Any) -> None:
+    """Mirror cookies received by ``forwarder`` back onto ``session``."""
+    jar = getattr(session, "cookies", None)
+    if jar is None or not hasattr(jar, "set"):
+        return
+    fwd_jar = forwarder.jar
+    if not fwd_jar:
+        return
+    for name, val in fwd_jar.items():
+        cname = str(name or "").strip()
+        if not cname or val is None:
+            continue
+        cval = str(val)
+        domains = _OAI_SC_COOKIE_DOMAINS if cname == "oai-sc" else ("auth.openai.com", ".openai.com")
+        for domain in domains:
+            try:
+                jar.set(cname, cval, domain=domain, path="/")
+            except TypeError:
+                try:
+                    jar.set(cname, cval)
+                except Exception:
+                    pass
+                break
+            except Exception:
+                pass
+
+
+class _CaseInsensitiveHeaders(dict):
+    """Case-insensitive dict for forwarded HTTP response headers."""
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        target = str(key).lower()
+        for existing_key, val in self.items():
+            if str(existing_key).lower() == target:
+                return val
+        return default
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        target = str(key).lower()
+        return any(str(existing_key).lower() == target for existing_key in self.keys())
+
+
+class _ForwardedResponse:
+    """Minimal response wrapper matching curl_cffi attributes consumed in register_account."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        headers: Mapping[str, Any] | None,
+        text: str,
+        url: str,
+    ) -> None:
+        self.status_code = int(status_code or 0)
+        self.headers: dict[str, Any] = _CaseInsensitiveHeaders(headers) if isinstance(headers, Mapping) else _CaseInsensitiveHeaders()
+        self.text = str(text or "")
+        self.url = str(url or "")
+
+    def json(self) -> Any:
+        return json.loads(self.text or "{}")
+
+
+def _header_get_ci(headers: Mapping[str, Any], target_lower: str) -> str:
+    for key, val in headers.items():
+        if str(key).lower() == target_lower and val is not None:
+            return str(val)
+    return ""
+
+
+class _AuthForwardingSession:
+    """Session adapter that routes ``auth.openai.com`` calls via ``NodeForwarder`` and shares cookies."""
+
+    _MAX_REDIRECTS = 10
+
+    def __init__(self, session: Any, forwarder: NodeForwarder) -> None:
+        self._session = session
+        self._forwarder = forwarder
+
+    @property
+    def cookies(self) -> Any:
+        return getattr(self._session, "cookies", None)
+
+    @property
+    def headers(self) -> Any:
+        return getattr(self._session, "headers", {})
+
+    def _is_auth_url(self, url: str) -> bool:
+        return _is_auth_openai_host(urlparse(str(url or "")).hostname or "")
+
+    def _forward_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+        json_body: Any = None,
+        data: Any = None,
+        timeout: float = 30.0,
+        allow_redirects: bool = True,
+    ) -> _ForwardedResponse:
+        _sync_session_cookies_to_forwarder(self._session, self._forwarder)
+
+        req_headers: dict[str, str] = {}
+        if isinstance(headers, Mapping):
+            for key, val in headers.items():
+                if key is not None and val is not None:
+                    req_headers[str(key)] = str(val)
+
+        body: Any = None
+        if json_body is not None:
+            body = json.dumps(json_body, ensure_ascii=False)
+            if not any(k.lower() == "content-type" for k in req_headers):
+                req_headers["content-type"] = "application/json"
+        elif data is not None:
+            if isinstance(data, (bytes, bytearray)):
+                body = data.decode("utf-8", errors="replace")
+            else:
+                body = str(data)
+
+        current_url = str(url or "")
+        current_method = str(method or "GET").strip().upper() or "GET"
+        current_headers = dict(req_headers)
+        current_body = body
+
+        for _ in range(self._MAX_REDIRECTS + 1):
+            raw = self._forwarder.request(
+                current_url,
+                method=current_method,
+                headers=current_headers,
+                body=current_body,
+                redirect="manual",
+                timeout=timeout,
+            )
+            _sync_forwarder_cookies_to_session(self._forwarder, self._session)
+            if raw.get("error"):
+                raise RuntimeError(f"node forwarder error: {raw['error']}")
+
+            status = int(raw.get("status") or 0)
+            resp_headers = raw.get("headers") if isinstance(raw.get("headers"), Mapping) else {}
+            resp_body = str(raw.get("body") or "")
+
+            if allow_redirects and status in (301, 302, 303, 307, 308):
+                loc = _header_get_ci(resp_headers, "location").strip()
+                if loc:
+                    next_url = urljoin(current_url, loc)
+                    if not self._is_auth_url(next_url):
+                        return _ForwardedResponse(
+                            status_code=status,
+                            headers=resp_headers,
+                            text=resp_body,
+                            url=next_url,
+                        )
+                    prev_host = (urlparse(current_url).hostname or "").lower()
+                    current_url = next_url
+                    if status in (301, 302, 303) and current_method not in ("GET", "HEAD"):
+                        current_method = "GET"
+                        current_body = None
+                    if prev_host == "auth.openai.com":
+                        for hk in list(current_headers):
+                            if hk.lower() == "sec-fetch-site":
+                                current_headers[hk] = "same-origin"
+                    continue
+
+            return _ForwardedResponse(
+                status_code=status,
+                headers=resp_headers,
+                text=resp_body,
+                url=current_url,
+            )
+
+        return _ForwardedResponse(
+            status_code=status,
+            headers=resp_headers,
+            text=resp_body,
+            url=current_url,
+        )
+
+    def get(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+        proxies: dict[str, str] | None = None,
+        timeout: float = 25.0,
+        allow_redirects: bool = True,
+    ) -> Any:
+        if self._is_auth_url(url):
+            return self._forward_request(
+                "GET",
+                url,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+            )
+        return self._session.get(
+            url,
+            headers=headers,
+            proxies=proxies,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+        )
+
+    def post(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, Any] | None = None,
+        json: Any = None,
+        data: Any = None,
+        proxies: dict[str, str] | None = None,
+        timeout: float = 30.0,
+        allow_redirects: bool = True,
+    ) -> Any:
+        if self._is_auth_url(url):
+            return self._forward_request(
+                "POST",
+                url,
+                headers=headers,
+                json_body=json,
+                data=data,
+                timeout=timeout,
+                allow_redirects=allow_redirects,
+            )
+        return self._session.post(
+            url,
+            headers=headers,
+            json=json,
+            data=data,
+            proxies=proxies,
+            timeout=timeout,
+            allow_redirects=allow_redirects,
+        )
+
+
+def _create_auth_forwarder(proxy: str = "") -> NodeForwarder:
+    """Create a NodeForwarder configured from PAYRAIL_NODE_* settings and optional proxy."""
+    env: dict[str, str] | None = None
+    proxy_url = str(proxy or "").strip()
+    if proxy_url:
+        env = {
+            "HTTP_PROXY": proxy_url,
+            "HTTPS_PROXY": proxy_url,
+            "ALL_PROXY": proxy_url,
+            "http_proxy": proxy_url,
+            "https_proxy": proxy_url,
+            "all_proxy": proxy_url,
+        }
+    return NodeForwarder(
+        script_path=app_config.node_forwarder_script(),
+        node_bin=app_config.node_bin(),
+        env=env,
+    )
+
+
 def _follow_auth_continue(
     session: Any,
     continue_url: str,
@@ -1258,6 +1596,11 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
     proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
     device_id = str(uuid.uuid4())
     session = curl_requests.Session(impersonate="chrome131")
+    auth_forwarder: NodeForwarder | None = None
+    auth_session: Any = session
+    if _is_node_forward_auth_enabled():
+        auth_forwarder = _create_auth_forwarder(config.proxy)
+        auth_session = _AuthForwardingSession(session, auth_forwarder)
     accept_language, browser_locale = _region_locale_defaults(config.region)
     user_agent = session.headers.get("User-Agent") or "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"
     base_headers = {
@@ -1312,9 +1655,10 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
 
         authorize_url, local_pkce_verifier = _build_authorize_url(auth_url, email=email, is_nextauth=True)
         authorize_headers = _auth_navigation_headers(base_headers, f"{CHATGPT_ORIGIN}/")
-        auth_resp = session.get(authorize_url, headers=authorize_headers, proxies=proxies, timeout=30, allow_redirects=True)
+        auth_resp = auth_session.get(authorize_url, headers=authorize_headers, proxies=proxies, timeout=30, allow_redirects=True)
         final_url = str(getattr(auth_resp, "url", None) or authorize_url)
         lane = _detect_auth_lane(final_url)
+        emit("authorize landing", "ok", f"lane={lane}; final_url={_sanitize_url_for_diag(final_url)}")
 
         navigation_id = _navigation_id_from_html(getattr(auth_resp, "text", ""), config.document_navigation_id)
         auth_base = _auth_navigation_headers(base_headers, final_url if urlparse(final_url).hostname == "auth.openai.com" else f"{AUTH_ORIGIN}/")
@@ -1340,7 +1684,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             ctx = _proof("authorize_continue", cont_page_url, True)
             call_headers = _auth_call_headers(auth_base, navigation_id)
             call_headers.update(ctx["headers"])
-            cont_resp = session.post(
+            cont_resp = auth_session.post(
                 f"{AUTH_ORIGIN}/api/accounts/authorize/continue",
                 headers=call_headers,
                 json={"username": {"kind": "email", "value": email}},
@@ -1368,7 +1712,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             ctx = _proof("username_password_create", pw_page_url, True)
             call_headers = _auth_call_headers(auth_base, navigation_id)
             call_headers.update(ctx["headers"])
-            reg = session.post(
+            reg = auth_session.post(
                 f"{AUTH_ORIGIN}/api/accounts/user/register",
                 headers=call_headers,
                 json={"password": pw, "username": email},
@@ -1381,7 +1725,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             reg_continue = _extract_continue_url(reg)
             if reg_continue:
                 _, navigation_id = _follow_auth_continue(
-                    session, reg_continue, base_headers=base_headers,
+                    auth_session, reg_continue, base_headers=base_headers,
                     referer=pw_page_url, proxies=proxies,
                     navigation_id=navigation_id, override_nav_id=config.document_navigation_id,
                 )
@@ -1392,7 +1736,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             call_headers = _auth_call_headers(auth_base, navigation_id)
             call_headers.update(ctx["headers"])
             issued_at = time.time()
-            otp_send = session.get(
+            otp_send = auth_session.get(
                 f"{AUTH_ORIGIN}/api/accounts/email-otp/send",
                 headers=call_headers, proxies=proxies, timeout=20,
             )
@@ -1412,7 +1756,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
                 if k.lower() in ("content-type", "openai-sentinel-so-token"):
                     call_headers.pop(k, None)
             otp_issued_at = time.time()
-            otp_send = session.post(
+            otp_send = auth_session.post(
                 f"{AUTH_ORIGIN}/api/accounts/passwordless/send-otp",
                 headers=call_headers, data=b"", proxies=proxies, timeout=25,
             )
@@ -1435,7 +1779,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         ctx = _proof(validate_flow, otp_page_url, validate_flow == "email_otp_validate")
         call_headers = _auth_call_headers(auth_base, navigation_id)
         call_headers.update(ctx["headers"])
-        validate = session.post(
+        validate = auth_session.post(
             f"{AUTH_ORIGIN}/api/accounts/email-otp/validate",
             headers=call_headers, json={"code": code}, proxies=proxies, timeout=30, allow_redirects=False,
         )
@@ -1446,7 +1790,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         val_continue = _extract_continue_url(validate)
         if val_continue:
             _, navigation_id = _follow_auth_continue(
-                session, val_continue, base_headers=base_headers,
+                auth_session, val_continue, base_headers=base_headers,
                 referer=otp_page_url, proxies=proxies,
                 navigation_id=navigation_id, override_nav_id=config.document_navigation_id,
             )
@@ -1457,7 +1801,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         ctx = _proof("oauth_create_account", about_page_url, True)
         call_headers = _auth_call_headers(auth_base, navigation_id)
         call_headers.update(ctx["headers"])
-        created = session.post(
+        created = auth_session.post(
             f"{AUTH_ORIGIN}/api/accounts/create_account",
             headers=call_headers,
             json={"name": name, "birthdate": str(config.birthdate or "1994-05-20")},
@@ -1471,12 +1815,12 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
 
         current = continue_url
         for _ in range(6):
-            resp = session.get(
+            resp = auth_session.get(
                 current, headers=_hop_headers(current, base_headers, device_id),
                 proxies=proxies, timeout=25, allow_redirects=False,
             )
             if resp.status_code in (301, 302, 303, 307, 308):
-                loc = str(resp.headers.get("Location") or "")
+                loc = str(resp.headers.get("Location") or resp.headers.get("location") or "")
                 if not loc:
                     break
                 current = urljoin(current, loc)
@@ -1503,4 +1847,9 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             out_payload["pkce_verifier"] = local_pkce_verifier
         return out_payload
     finally:
+        if auth_forwarder is not None:
+            try:
+                auth_forwarder.close()
+            except Exception:
+                pass
         session.close()

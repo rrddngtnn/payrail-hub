@@ -69,3 +69,18 @@ def allowed_hosts() -> str:
 
 def allow_http() -> bool:
     return cfg_bool("ALLOW_HTTP", False)
+
+
+def node_forward_auth() -> bool:
+    """Opt-in Node forwarder transport for auth.openai.com calls (default off)."""
+    return cfg_bool("NODE_FORWARD_AUTH", False)
+
+
+def node_bin() -> str:
+    """Resolve Node.js binary path: PAYRAIL_NODE_BIN > PAYRAIL_NODE_PATH > 'node'."""
+    return _cfg("NODE_BIN") or _cfg("NODE_PATH") or "node"
+
+
+def node_forwarder_script() -> str:
+    """Optional override path for the Node HTTP forwarder script (PAYRAIL_NODE_FORWARDER_SCRIPT)."""
+    return _cfg("NODE_FORWARDER_SCRIPT")
