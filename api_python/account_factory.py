@@ -24,8 +24,10 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 try:  # package import
+    from .mail_providers import MailboxHandle, NormalizedMessage, get_adapter
     from .session_auth import SESSION_COOKIE_NAMES, _reassemble_chunked_session_cookies
 except ImportError:  # flat import
+    from mail_providers import MailboxHandle, NormalizedMessage, get_adapter
     from session_auth import SESSION_COOKIE_NAMES, _reassemble_chunked_session_cookies
 
 AUTH_ORIGIN = "https://auth.openai.com"
@@ -114,11 +116,12 @@ class MailConfig:
     imap_password: str = ""
     imap_mailbox: str = "INBOX"
     timeout: float = 90.0
+    provider_options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class RegistrationConfig:
-    email: str
+    email: str = ""
     password: str = ""
     proxy: str = ""
     region: str = "ID"
@@ -468,13 +471,114 @@ def _otp_filters(config: MailConfig) -> dict[str, Any]:
     }
 
 
+def _adapter_options(config: MailConfig) -> dict[str, Any]:
+    opts: dict[str, Any] = dict(config.provider_options or {})
+    if config.api_url and not opts.get("api_base"):
+        opts["api_base"] = config.api_url
+    if config.api_key and not opts.get("api_key"):
+        opts["api_key"] = config.api_key
+    if config.imap_host and not opts.get("imap_host"):
+        opts["imap_host"] = config.imap_host
+    if config.imap_port and not opts.get("imap_port"):
+        opts["imap_port"] = config.imap_port
+    if config.imap_user and not opts.get("imap_user"):
+        opts["imap_user"] = config.imap_user
+    if config.imap_mailbox and not opts.get("imap_mailbox"):
+        opts["imap_mailbox"] = config.imap_mailbox
+    return opts
+
+
+def _extract_code_from_messages(
+    messages: list[NormalizedMessage],
+    config: MailConfig,
+    *,
+    since_ts: float = 0.0,
+) -> str:
+    seen_ids = {str(x).strip().lower().strip("<>") for x in (config.seen_message_ids or ()) if str(x).strip()}
+    sender_needle = str(config.sender_contains or "").strip().lower()
+    recipient_needle = str(config.recipient_contains or "").strip().lower()
+    excluded = tuple(config.excluded_otps or ())
+    baseline = str(config.baseline_code or "")
+    for msg in messages:
+        if since_ts and msg.received_at is not None and msg.received_at < float(since_ts):
+            continue
+        norm_id = str(msg.id or "").strip().lower().strip("<>")
+        if norm_id and norm_id in seen_ids:
+            continue
+        if sender_needle and sender_needle not in str(msg.sender or "").lower():
+            continue
+        if recipient_needle and recipient_needle not in str(msg.recipient or "").lower():
+            continue
+        body_text = "\n".join(part for part in (msg.text, msg.html) if part)
+        code = _extract_imap_message_code(
+            subject=str(msg.subject or ""),
+            body_text=body_text,
+            excluded=excluded,
+            baseline=baseline,
+        )
+        if code:
+            return code
+    return ""
+
+
+def _resolve_mailbox_adapter(config: MailConfig) -> Any:
+    if (config.mode or "manual").strip().lower() != "api":
+        return None
+    return get_adapter(config.api_provider)
+
+
+def provision_mailbox_if_needed(config: MailConfig, email: str = "") -> MailboxHandle | None:
+    """Provision or attach a mailbox handle when mode=='api' and api_provider is a registered adapter."""
+    adapter = _resolve_mailbox_adapter(config)
+    if adapter is None:
+        return None
+    return adapter.create_mailbox(email=str(email or "").strip(), options=_adapter_options(config))
+
+
+def fetch_otp_adapter(
+    config: MailConfig,
+    email: str,
+    *,
+    since_ts: float = 0.0,
+    timeout_cap: float | None = None,
+    handle: MailboxHandle | None = None,
+) -> str:
+    adapter = _resolve_mailbox_adapter(config)
+    if adapter is None:
+        return ""
+    opts = _adapter_options(config)
+    eff_handle = handle or MailboxHandle(
+        provider=adapter.name,
+        email=str(email or "").strip(),
+        token=str(opts.get("mailbox_token") or opts.get("token") or ""),
+        metadata={k: v for k, v in opts.items() if k in ("api_base", "graph_base", "token_url", "sink_type")},
+    )
+    req_timeout = max(1.0, float(timeout_cap)) if timeout_cap is not None else 15.0
+    messages = adapter.fetch_messages(
+        eff_handle,
+        since_ts=since_ts,
+        options=opts,
+        timeout=req_timeout,
+    )
+    return _extract_code_from_messages(messages, config, since_ts=since_ts)
+
+
 def fetch_otp_api(
     config: MailConfig,
     email: str,
     *,
     since_ts: float = 0.0,
     timeout_cap: float | None = None,
+    handle: MailboxHandle | None = None,
 ) -> str:
+    if _resolve_mailbox_adapter(config) is not None:
+        return fetch_otp_adapter(
+            config,
+            email,
+            since_ts=since_ts,
+            timeout_cap=timeout_cap,
+            handle=handle,
+        )
     if not config.api_url:
         return ""
     from curl_cffi import requests as curl_requests
@@ -522,7 +626,14 @@ def fetch_otp_api(
         session.close()
 
 
-def wait_for_otp(config: MailConfig, email: str, *, since_ts: float, step: Callable | None = None) -> str:
+def wait_for_otp(
+    config: MailConfig,
+    email: str,
+    *,
+    since_ts: float,
+    step: Callable | None = None,
+    handle: MailboxHandle | None = None,
+) -> str:
     mode = (config.mode or "manual").strip().lower()
     if mode == "manual":
         return _find_code(config.otp, **_otp_filters(config))
@@ -531,7 +642,7 @@ def wait_for_otp(config: MailConfig, email: str, *, since_ts: float, step: Calla
         remaining = max(1.0, deadline - time.time())
         try:
             code = (
-                fetch_otp_api(config, email, since_ts=since_ts, timeout_cap=remaining)
+                fetch_otp_api(config, email, since_ts=since_ts, timeout_cap=remaining, handle=handle)
                 if mode == "api"
                 else fetch_otp_imap(config, email, since_ts=since_ts)
             )
@@ -1137,6 +1248,11 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             step(name, status, detail)
 
     email = str(config.email or "").strip()
+    mailbox_handle = provision_mailbox_if_needed(config.mail, email)
+    if mailbox_handle is not None:
+        if mailbox_handle.email:
+            email = mailbox_handle.email.strip()
+        emit("mailbox provisioned", "ok", f"provider={mailbox_handle.provider}")
     if "@" not in email:
         raise ValueError("valid email is required")
     proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
@@ -1307,7 +1423,10 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
                 else:
                     raise RuntimeError(f"passwordless/send-otp failed: HTTP {otp_send.status_code} {str(otp_send.text)[:180]}")
 
-        code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step)
+        if mailbox_handle is not None:
+            code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step, handle=mailbox_handle)
+        else:
+            code = wait_for_otp(config.mail, email, since_ts=otp_issued_at, step=step)
         if not code:
             raise RuntimeError("OTP timeout")
         otp_page_url = f"{AUTH_ORIGIN}/email-verification"
