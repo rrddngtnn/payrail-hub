@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Any
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, ROOT)
@@ -28,6 +29,25 @@ def _parse_json_object(raw: str, flag_name: str) -> dict[str, str]:
     return out
 
 
+def _parse_provider_options_by_provider(raw: str, flag_name: str) -> dict[str, dict[str, Any]]:
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{flag_name} must be a JSON object keyed by provider")
+    out: dict[str, dict[str, Any]] = {}
+    for provider_key, opts in parsed.items():
+        norm_provider = str(provider_key or "").strip().lower()
+        if not norm_provider:
+            raise ValueError(f"{flag_name} contains an empty provider key")
+        if not isinstance(opts, dict):
+            raise ValueError(f"{flag_name}[{provider_key!r}] must be a JSON object")
+        out[norm_provider] = {
+            str(k).strip(): v
+            for k, v in opts.items()
+            if str(k).strip() and v is not None
+        }
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create a ChatGPT account and capture its accessToken")
     parser.add_argument("--email", default="", help="required unless mailbox adapter provisions one")
@@ -44,6 +64,11 @@ def main() -> int:
     parser.add_argument("--otp-keyword", default="")
     parser.add_argument("--otp-wait-ms", type=int, default=0)
     parser.add_argument("--provider-options-json", default="", help="JSON object of mailbox provider options")
+    parser.add_argument("--mail-providers", action="append", default=[], help="Ordered mailbox provider fallback list (repeat or comma-separate)")
+    parser.add_argument("--mail-provider-options-json", default="", help="JSON object of per-provider mailbox options keyed by provider")
+    parser.add_argument("--otp-resend-path", default="", help="Opt-in OTP resend endpoint path (disabled by default)")
+    parser.add_argument("--otp-resend-method", default="POST", help="HTTP method for opt-in OTP resend endpoint")
+    parser.add_argument("--otp-resend-body-json", default="", help="Optional JSON object or string body template for opt-in OTP resend")
     parser.add_argument("--mail-api-base", "--api-base", dest="mail_api_base", default="", help="Base URL for mailbox provider adapter")
     parser.add_argument("--mail-domain", "--domain", dest="mail_domain", default="", help="Mailbox domain for provider provisioning")
     parser.add_argument("--mail-admin-token", "--admin-token", dest="mail_admin_token", default="", help="Admin auth token for self-hosted mailbox adapters")
@@ -109,6 +134,30 @@ def main() -> int:
         val = str(raw_val or "").strip()
         if val:
             provider_options[opt_key] = val
+    provider_options_by_provider: dict[str, dict[str, Any]] = {}
+    if args.mail_provider_options_json.strip():
+        try:
+            provider_options_by_provider = _parse_provider_options_by_provider(
+                args.mail_provider_options_json,
+                "--mail-provider-options-json",
+            )
+        except (json.JSONDecodeError, ValueError) as exc:
+            print(f"ERROR: invalid --mail-provider-options-json: {exc}", file=sys.stderr)
+            return 1
+    mail_providers = tuple(
+        item.strip().lower()
+        for raw_entry in (args.mail_providers or [])
+        for item in str(raw_entry or "").split(",")
+        if item.strip()
+    )
+    resend_body_template: dict[str, Any] | str | None = None
+    if args.otp_resend_body_json.strip():
+        raw_resend_body = args.otp_resend_body_json.strip()
+        try:
+            parsed_resend = json.loads(raw_resend_body)
+            resend_body_template = parsed_resend if isinstance(parsed_resend, dict) else raw_resend_body
+        except json.JSONDecodeError:
+            resend_body_template = raw_resend_body
     if int(args.otp_wait_ms or 0) < 0:
         print("ERROR: --otp-wait-ms must be non-negative", file=sys.stderr)
         return 1
@@ -135,6 +184,11 @@ def main() -> int:
         imap_mailbox=args.imap_mailbox,
         timeout=args.otp_timeout,
         provider_options=provider_options,
+        providers=mail_providers,
+        provider_options_by_provider=provider_options_by_provider,
+        resend_path=args.otp_resend_path.strip(),
+        resend_method=args.otp_resend_method.strip().upper() or "POST",
+        resend_body_template=resend_body_template,
     )
     cfg = RegistrationConfig(
         email=args.email.strip(),

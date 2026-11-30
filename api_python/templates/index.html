@@ -1187,6 +1187,14 @@
                   <label for="accProviderOptions">Provider options (JSON object)</label>
                   <textarea id="accProviderOptions" name="provider_options" class="textarea-compact" autocomplete="off" spellcheck="false" placeholder='{"api_base": "https://..."}'></textarea>
                 </div>
+                <div>
+                  <label for="accMailProviders">Fallback providers (comma-separated)</label>
+                  <input id="accMailProviders" name="mail_providers" type="text" autocomplete="off" placeholder="provider_a, provider_b">
+                </div>
+                <div class="field-span-all">
+                  <label for="accMailProviderOptionsJson">Per-provider options (JSON object keyed by provider)</label>
+                  <textarea id="accMailProviderOptionsJson" name="mail_provider_options_json" class="textarea-compact" autocomplete="off" spellcheck="false" placeholder='{"provider_a": {"api_base": "https://..."}}'></textarea>
+                </div>
               </div>
             </div>
 
@@ -2131,6 +2139,8 @@
 
       let otpQueryParams = null;
       let providerOptions = null;
+      let mailProviders = [];
+      let mailProviderOptionsJson = '';
       let excludedOtps = [];
       let seenMessageIds = [];
       let otpWaitMs = 0;
@@ -2139,6 +2149,8 @@
       try {
         otpQueryParams = parseOtpQueryParams($('#accOtpQueryParams')?.value);
         providerOptions = parseOtpQueryParams($('#accProviderOptions')?.value);
+        mailProviders = parseListInput($('#accMailProviders')?.value, 16, 'Fallback providers');
+        mailProviderOptionsJson = ($('#accMailProviderOptionsJson')?.value || '').trim();
         excludedOtps = parseListInput($('#accExcludedOtps')?.value, 32, 'Excluded OTPs');
         seenMessageIds = parseListInput($('#accSeenMessageIds')?.value, 64, 'Seen message IDs');
 
@@ -2216,6 +2228,12 @@
       }
       if (providerOptions !== null) {
         payload.provider_options = providerOptions;
+      }
+      if (mailProviders.length) {
+        payload.mail_providers = mailProviders;
+      }
+      if (mailProviderOptionsJson) {
+        payload.mail_provider_options_json = mailProviderOptionsJson;
       }
 
       const createBtn = $('#accCreateBtn');

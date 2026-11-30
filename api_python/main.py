@@ -7,6 +7,7 @@ import re
 import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -140,6 +141,8 @@ class AccountCreateBody(BaseModel):
     otp_keyword: str = Field(default="", max_length=128)
     otp_wait_ms: int = Field(default=0, ge=0, le=60000)
     provider_options: dict[str, str] | None = Field(default=None, max_length=32)
+    mail_providers: list[str] = Field(default_factory=list, max_length=16)
+    mail_provider_options_json: str | dict[str, dict[str, Any]] | None = Field(default=None)
     mail_api_base: str = Field(default="", max_length=512)
     mail_domain: str = Field(default="", max_length=256)
     mail_admin_token: str = Field(default="", max_length=512)
@@ -409,6 +412,40 @@ async def account_promos(request: Request, body: MultiPromoBody):
     return result
 
 
+def _parse_mail_provider_options_json(
+    raw: str | dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"mail_provider_options_json must be valid JSON: {exc}") from exc
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        raise ValueError("mail_provider_options_json must be a JSON object keyed by provider")
+    if not isinstance(parsed, dict):
+        raise ValueError("mail_provider_options_json must be a JSON object keyed by provider")
+    out: dict[str, dict[str, Any]] = {}
+    for provider_key, opts in parsed.items():
+        norm_provider = str(provider_key or "").strip().lower()
+        if not norm_provider:
+            raise ValueError("mail_provider_options_json contains an empty provider key")
+        if not isinstance(opts, dict):
+            raise ValueError(f"mail_provider_options_json[{provider_key!r}] must be a JSON object")
+        out[norm_provider] = {
+            str(k).strip(): v
+            for k, v in opts.items()
+            if str(k).strip() and v is not None
+        }
+    return out
+
+
 @app.post("/api/account/create")
 async def account_create(request: Request, body: AccountCreateBody):
     require_user(request)
@@ -433,6 +470,16 @@ async def account_create(request: Request, body: AccountCreateBody):
         val = str(raw_val or "").strip()
         if val:
             provider_opts[opt_key] = val
+    try:
+        provider_options_by_provider = _parse_mail_provider_options_json(body.mail_provider_options_json)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    mail_providers = tuple(
+        item.strip().lower()
+        for raw_entry in (body.mail_providers or [])
+        for item in str(raw_entry or "").split(",")
+        if item.strip()
+    )
 
     mail = MailConfig(
         mode=body.otp_mode.strip().lower(),
@@ -456,6 +503,8 @@ async def account_create(request: Request, body: AccountCreateBody):
         imap_mailbox=body.imap_mailbox.strip() or "INBOX",
         timeout=float(body.otp_timeout),
         provider_options=provider_opts,
+        providers=mail_providers,
+        provider_options_by_provider=provider_options_by_provider,
     )
     cfg = RegistrationConfig(
         email=body.email.strip(),

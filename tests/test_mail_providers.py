@@ -820,3 +820,614 @@ def test_fastapi_account_create_body_accepts_provider_options_and_fields():
     assert body.mail_client_id == "cid_x"
     assert body.mail_basic_auth == "user:pass"
     assert body.mail_mailbox_token == "tok_x"
+
+
+# ---------------------------------------------------------------------------
+# 9. Mailbox provider fallback & opt-in resend
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_jwt() -> str:
+    return (
+        base64.urlsafe_b64encode(json.dumps({"alg": "RS256"}).encode()).rstrip(b"=").decode()
+        + "."
+        + base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 3600}).encode()).rstrip(b"=").decode()
+        + ".sig"
+    )
+
+
+def _make_fake_session_class(
+    *,
+    expected_token: str,
+    lane: str = "otp",
+    request_log: list[dict] | None = None,
+    on_resend: object = None,
+    resend_status: int = 200,
+):
+    log = request_log if request_log is not None else []
+
+    class FakeResp:
+        def __init__(self, status_code=200, *, json_data=None, text="", headers=None, url=""):
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            return self._json if self._json is not None else json.loads(self.text or "{}")
+
+    class FakeSession:
+        def __init__(self, *a, **kw):
+            self.headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"}
+            self.closed = False
+
+        def get(self, url, headers=None, proxies=None, timeout=20, allow_redirects=True):
+            log.append({"method": "GET", "url": url, "headers": dict(headers or {})})
+            if url.endswith("/api/auth/csrf"):
+                return FakeResp(200, json_data={"csrfToken": "csrf_fb"}, url=url)
+            if "oauth/authorize" in url:
+                landing = (
+                    "https://auth.openai.com/create-account/password"
+                    if lane == "password_signup"
+                    else "https://auth.openai.com/create-account/check-email"
+                )
+                return FakeResp(200, text="landing", url=landing)
+            if url.endswith("/api/accounts/email-otp/send"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/auth/session"):
+                return FakeResp(200, json_data={"accessToken": expected_token, "sessionToken": "st_fb"}, url=url)
+            if "/api/accounts/" in url:
+                if callable(on_resend):
+                    on_resend(url, headers, None)
+                return FakeResp(resend_status, json_data={"resent": True}, url=url)
+            return FakeResp(200, text="ok", url=url)
+
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
+            log.append({"method": "POST", "url": url, "headers": dict(headers or {}), "json": json, "data": data})
+            if url.endswith("/api/auth/signin/openai"):
+                return FakeResp(200, json_data={"url": "https://auth.openai.com/oauth/authorize?state=s1"}, url=url)
+            if url.endswith("/api/accounts/user/register"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/passwordless/send-otp"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/email-otp/validate"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/create_account"):
+                return FakeResp(
+                    200,
+                    json_data={"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=cb_fb"},
+                    url=url,
+                )
+            if "/api/accounts/" in url:
+                if callable(on_resend):
+                    on_resend(url, headers, json if json is not None else data)
+                return FakeResp(resend_status, json_data={"resent": True}, url=url)
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self):
+            self.closed = True
+
+    return FakeSession
+
+
+def _install_fast_clock(monkeypatch, step_sec: float = 6.0):
+    now = [1796000000.0]
+
+    def fake_time():
+        return now[0]
+
+    def fake_sleep(secs):
+        now[0] += max(step_sec, float(secs or 0.0))
+
+    monkeypatch.setattr(account_factory.time, "time", fake_time)
+    monkeypatch.setattr(account_factory.time, "sleep", fake_sleep)
+
+
+def test_fallback_first_provider_times_out_then_second_succeeds(monkeypatch):
+    import curl_cffi.requests as curl_requests
+
+    expected_token = _make_fake_jwt()
+    request_log: list[dict] = []
+    provision_order: list[tuple[str, dict]] = []
+    steps: list[tuple[str, str, str]] = []
+
+    class SilentProvider:
+        name = "prov_alpha"
+
+        def create_mailbox(self, *, email="", options=None):
+            provision_order.append((self.name, dict(options or {})))
+            return MailboxHandle(provider=self.name, email="u1@alpha.test", token="tok_a")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            return []
+
+    class WorkingProvider:
+        name = "prov_beta"
+
+        def create_mailbox(self, *, email="", options=None):
+            provision_order.append((self.name, dict(options or {})))
+            return MailboxHandle(provider=self.name, email="u2@beta.test", token="tok_b")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            return [NormalizedMessage(id="m_beta_1", text="Your verification code is 882211", received_at=since_ts + 1)]
+
+    adapters = {"prov_alpha": SilentProvider(), "prov_beta": WorkingProvider()}
+    monkeypatch.setattr(account_factory, "get_adapter", lambda name: adapters.get(str(name or "").strip().lower()))
+    monkeypatch.setattr(
+        curl_requests,
+        "Session",
+        _make_fake_session_class(expected_token=expected_token, request_log=request_log),
+    )
+    monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
+        "token": "tok_sent", "so_token": "", "oai_sc": "", "headers": {"OpenAI-Sentinel-Token": "tok_sent"},
+        "flow": kw.get("flow", ""), "page_url": kw.get("page_url", ""),
+    })
+    _install_fast_clock(monkeypatch, step_sec=10.0)
+
+    res = register_account(
+        RegistrationConfig(
+            email="",
+            proxy="http://proxy.local:8080",
+            mail=MailConfig(
+                mode="api",
+                timeout=5.0,
+                providers=("prov_alpha", "prov_beta"),
+                provider_options={"shared_flag": "on"},
+                provider_options_by_provider={
+                    "prov_alpha": {"domain": "alpha.test"},
+                    "prov_beta": {"domain": "beta.test"},
+                },
+            ),
+        ),
+        step=lambda n, s, d: steps.append((n, s, d)),
+    )
+
+    assert res["success"] is True
+    assert res["email"] == "u2@beta.test"
+    assert res["mail_provider"] == "prov_beta"
+    assert [name for name, _ in provision_order] == ["prov_alpha", "prov_beta"]
+    assert provision_order[0][1]["domain"] == "alpha.test"
+    assert provision_order[0][1]["shared_flag"] == "on"
+    assert provision_order[1][1]["domain"] == "beta.test"
+    assert provision_order[1][1]["shared_flag"] == "on"
+    assert any(r["url"].endswith("/api/accounts/email-otp/validate") and r.get("json") == {"code": "882211"} for r in request_log)
+    assert any(name == "mailbox fallback" and "prov_alpha" in detail for name, _st, detail in steps)
+    # Resend disabled by default: only 1 send-otp per provider attempt (2 total), no resend calls
+    send_calls = [r for r in request_log if r["url"].endswith("/api/accounts/passwordless/send-otp")]
+    assert len(send_calls) == 2
+
+
+def test_fallback_first_provider_provision_failure_then_second_succeeds(monkeypatch):
+    import curl_cffi.requests as curl_requests
+
+    expected_token = _make_fake_jwt()
+    steps: list[tuple[str, str, str]] = []
+
+    class BrokenProvider:
+        name = "prov_broken"
+
+        def create_mailbox(self, *, email="", options=None):
+            raise RuntimeError("upstream mailbox provider 503")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            raise AssertionError("fetch_messages should not be called after provision failure")
+
+    class HealthyProvider:
+        name = "prov_healthy"
+
+        def create_mailbox(self, *, email="", options=None):
+            return MailboxHandle(provider=self.name, email="ok@healthy.test", token="tok_h")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            return [NormalizedMessage(id="m_h1", text="Code: 445566", received_at=since_ts + 1)]
+
+    adapters = {"prov_broken": BrokenProvider(), "prov_healthy": HealthyProvider()}
+    monkeypatch.setattr(account_factory, "get_adapter", lambda name: adapters.get(str(name or "").strip().lower()))
+    monkeypatch.setattr(curl_requests, "Session", _make_fake_session_class(expected_token=expected_token))
+    monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
+        "token": "", "so_token": "", "oai_sc": "", "headers": {},
+        "flow": kw.get("flow", ""), "page_url": kw.get("page_url", ""),
+    })
+
+    res = register_account(
+        RegistrationConfig(
+            email="",
+            proxy="http://proxy.local:8080",
+            mail=MailConfig(mode="api", providers=("prov_broken", "prov_healthy")),
+        ),
+        step=lambda n, s, d: steps.append((n, s, d)),
+    )
+
+    assert res["success"] is True
+    assert res["email"] == "ok@healthy.test"
+    assert res["mail_provider"] == "prov_healthy"
+    assert any(name == "mailbox fallback" and "prov_broken" in detail for name, _st, detail in steps)
+
+
+def test_resend_called_once_when_configured_recovers_first_provider(monkeypatch):
+    import curl_cffi.requests as curl_requests
+
+    expected_token = _make_fake_jwt()
+    request_log: list[dict] = []
+    proof_calls: list[dict] = []
+    resend_events: list[tuple[str, dict, object]] = []
+    resent_flag = {"done": False}
+
+    class DelayedProvider:
+        name = "prov_one"
+
+        def create_mailbox(self, *, email="", options=None):
+            return MailboxHandle(provider=self.name, email="one@p1.test", token="tok_1")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            if not resent_flag["done"]:
+                return []
+            return [NormalizedMessage(id="m_resent", text="Your code is 334455", received_at=since_ts + 1)]
+
+    class UnusedSecondProvider:
+        name = "prov_two"
+
+        def create_mailbox(self, *, email="", options=None):
+            raise AssertionError("second provider should not be provisioned when resend succeeds on first")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            raise AssertionError("unreachable")
+
+    def on_resend(url, headers, body):
+        resent_flag["done"] = True
+        resend_events.append((url, dict(headers or {}), body))
+
+    def spy_sentinel(*args, **kwargs):
+        proof_calls.append({
+            "flow": kwargs.get("flow", args[2] if len(args) > 2 else ""),
+            "page_url": kwargs.get("page_url", ""),
+            "include_so_token": kwargs.get("include_so_token", True),
+        })
+        hdrs = {"OpenAI-Sentinel-Token": f"sent_{len(proof_calls)}"}
+        if kwargs.get("include_so_token"):
+            hdrs["OpenAI-Sentinel-SO-Token"] = f"so_{len(proof_calls)}"
+        return {
+            "token": hdrs["OpenAI-Sentinel-Token"],
+            "so_token": hdrs.get("OpenAI-Sentinel-SO-Token", ""),
+            "oai_sc": "",
+            "headers": hdrs,
+            "flow": proof_calls[-1]["flow"],
+            "page_url": proof_calls[-1]["page_url"],
+        }
+
+    adapters = {"prov_one": DelayedProvider(), "prov_two": UnusedSecondProvider()}
+    monkeypatch.setattr(account_factory, "get_adapter", lambda name: adapters.get(str(name or "").strip().lower()))
+    monkeypatch.setattr(
+        curl_requests,
+        "Session",
+        _make_fake_session_class(expected_token=expected_token, request_log=request_log, on_resend=on_resend),
+    )
+    monkeypatch.setattr(account_factory, "_sentinel_context", spy_sentinel)
+    _install_fast_clock(monkeypatch, step_sec=10.0)
+
+    res = register_account(
+        RegistrationConfig(
+            email="",
+            proxy="http://proxy.local:8080",
+            mail=MailConfig(
+                mode="api",
+                timeout=5.0,
+                providers=("prov_one", "prov_two"),
+                resend_path="/api/accounts/custom-resend",
+                resend_method="POST",
+                resend_body_template={"email": "{email}", "source": "{provider}"},
+            ),
+        )
+    )
+
+    assert res["success"] is True
+    assert res["email"] == "one@p1.test"
+    assert res["mail_provider"] == "prov_one"
+    assert len(resend_events) == 1
+    resend_url, resend_headers, resend_body = resend_events[0]
+    assert resend_url == "https://auth.openai.com/api/accounts/custom-resend"
+    assert resend_body == {"email": "one@p1.test", "source": "prov_one"}
+    assert resend_headers["referer"] == "https://auth.openai.com/email-verification"
+    assert resend_headers.get("OpenAI-Sentinel-Token")
+    assert resend_headers.get("x-openai-document-navigation-id")
+    # Proof context for resend (call #2) matches OTP-send step (call #1)
+    assert proof_calls[1] == proof_calls[0]
+    assert proof_calls[1] == {
+        "flow": "authorize_continue",
+        "page_url": "https://auth.openai.com/email-verification",
+        "include_so_token": False,
+    }
+
+
+def test_resend_called_once_before_fallback_to_second_provider_password_lane(monkeypatch):
+    import curl_cffi.requests as curl_requests
+
+    expected_token = _make_fake_jwt()
+    request_log: list[dict] = []
+    proof_calls: list[dict] = []
+    resend_count = {"n": 0}
+
+    class AlwaysEmptyProvider:
+        name = "prov_first"
+
+        def create_mailbox(self, *, email="", options=None):
+            return MailboxHandle(provider=self.name, email="first@p1.test", token="tok_1")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            return []
+
+    class SecondSuccessProvider:
+        name = "prov_second"
+
+        def create_mailbox(self, *, email="", options=None):
+            return MailboxHandle(provider=self.name, email="second@p2.test", token="tok_2")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            return [NormalizedMessage(id="m_2", text="Verification code: 776655", received_at=since_ts + 1)]
+
+    def on_resend(url, headers, body):
+        resend_count["n"] += 1
+
+    def spy_sentinel(*args, **kwargs):
+        entry = {
+            "flow": kwargs.get("flow", args[2] if len(args) > 2 else ""),
+            "page_url": kwargs.get("page_url", ""),
+            "include_so_token": kwargs.get("include_so_token", True),
+        }
+        proof_calls.append(entry)
+        hdrs = {"OpenAI-Sentinel-Token": f"sent_{len(proof_calls)}"}
+        if entry["include_so_token"]:
+            hdrs["OpenAI-Sentinel-SO-Token"] = f"so_{len(proof_calls)}"
+        return {
+            "token": hdrs["OpenAI-Sentinel-Token"],
+            "so_token": hdrs.get("OpenAI-Sentinel-SO-Token", ""),
+            "oai_sc": "",
+            "headers": hdrs,
+            "flow": entry["flow"],
+            "page_url": entry["page_url"],
+        }
+
+    adapters = {"prov_first": AlwaysEmptyProvider(), "prov_second": SecondSuccessProvider()}
+    monkeypatch.setattr(account_factory, "get_adapter", lambda name: adapters.get(str(name or "").strip().lower()))
+    monkeypatch.setattr(
+        curl_requests,
+        "Session",
+        _make_fake_session_class(
+            expected_token=expected_token,
+            lane="password_signup",
+            request_log=request_log,
+            on_resend=on_resend,
+        ),
+    )
+    monkeypatch.setattr(account_factory, "_sentinel_context", spy_sentinel)
+    _install_fast_clock(monkeypatch, step_sec=10.0)
+
+    res = register_account(
+        RegistrationConfig(
+            email="",
+            proxy="http://proxy.local:8080",
+            mail=MailConfig(
+                mode="api",
+                timeout=5.0,
+                providers=("prov_first", "prov_second"),
+                resend_path="/api/accounts/resend-otp",
+                resend_method="GET",
+            ),
+        )
+    )
+
+    assert res["success"] is True
+    assert res["email"] == "second@p2.test"
+    assert res["mail_provider"] == "prov_second"
+    # Resend called exactly once for prov_first, zero times for prov_second
+    assert resend_count["n"] == 1
+    resend_reqs = [r for r in request_log if r["url"] == "https://auth.openai.com/api/accounts/resend-otp"]
+    assert len(resend_reqs) == 1
+    assert resend_reqs[0]["method"] == "GET"
+    assert resend_reqs[0]["headers"].get("OpenAI-Sentinel-SO-Token")
+    # In password_signup lane: proof #0=register, #1=email-otp/send, #2=resend (same include_so=True as #1)
+    assert proof_calls[2] == proof_calls[1]
+    assert proof_calls[2]["include_so_token"] is True
+
+
+def test_resend_disabled_by_default_makes_zero_resend_calls(monkeypatch):
+    import curl_cffi.requests as curl_requests
+
+    default_mail = MailConfig()
+    assert default_mail.providers == ()
+    assert default_mail.provider_options_by_provider == {}
+    assert default_mail.resend_path == ""
+    assert default_mail.resend_method == "POST"
+    assert default_mail.resend_body_template is None
+
+    # Direct helper check: disabled by default performs no HTTP or proof call
+    class FailSession:
+        def get(self, *a, **kw):
+            raise AssertionError("GET must not be called when resend_path is empty")
+
+        def post(self, *a, **kw):
+            raise AssertionError("POST must not be called when resend_path is empty")
+
+    assert (
+        account_factory.resend_otp(
+            FailSession(),
+            default_mail,
+            email="u@example.com",
+            auth_base={"user-agent": "Mozilla/5.0 Chrome/131.0.0.0"},
+            navigation_id="nav_1234",
+            proof_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("proof_fn must not be called")),
+        )
+        is None
+    )
+
+    # End-to-end check: timeout with default resend config makes 1 wait and 0 resend calls
+    request_log: list[dict] = []
+    wait_calls: list[str] = []
+
+    class SilentOnly:
+        name = "silent_only"
+
+        def create_mailbox(self, *, email="", options=None):
+            return MailboxHandle(provider=self.name, email="silent@example.test", token="tok_s")
+
+        def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
+            return []
+
+    monkeypatch.setattr(account_factory, "get_adapter", lambda name: SilentOnly() if name == "silent_only" else None)
+    monkeypatch.setattr(
+        curl_requests,
+        "Session",
+        _make_fake_session_class(expected_token=_make_fake_jwt(), request_log=request_log),
+    )
+    monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
+        "token": "", "so_token": "", "oai_sc": "", "headers": {},
+        "flow": kw.get("flow", ""), "page_url": kw.get("page_url", ""),
+    })
+
+    def spy_wait(mail_cfg, email, *, since_ts, step=None, handle=None):
+        wait_calls.append(email)
+        return ""
+
+    monkeypatch.setattr(account_factory, "wait_for_otp", spy_wait)
+
+    with pytest.raises(RuntimeError, match="OTP timeout"):
+        register_account(
+            RegistrationConfig(
+                email="",
+                proxy="http://proxy.local:8080",
+                mail=MailConfig(mode="api", api_provider="silent_only"),
+            )
+        )
+
+    assert wait_calls == ["silent@example.test"]
+    send_calls = [r for r in request_log if r["url"].endswith("/api/accounts/passwordless/send-otp")]
+    assert len(send_calls) == 1
+
+
+def test_cli_wires_mail_providers_and_provider_options_json(monkeypatch, capsys):
+    script_path = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "scripts", "create_account.py")
+    )
+    spec = importlib.util.spec_from_file_location("create_account_cli_fb_mod", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    captured: dict = {}
+
+    def fake_register(cfg, *, step=None):
+        captured["cfg"] = cfg
+        return {
+            "success": True,
+            "email": "ok@b.test",
+            "password": "pw",
+            "access_token": "tok_fb_cli",
+            "session_token": "sess_fb",
+        }
+
+    monkeypatch.setattr(mod, "register_account", fake_register)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "create_account.py",
+            "--proxy", "http://proxy.local:8080",
+            "--otp-mode", "api",
+            "--mail-providers", "prov_b,prov_a",
+            "--mail-providers", "prov_c",
+            "--mail-provider-options-json",
+            '{"prov_a":{"domain":"a.test"},"prov_b":{"api_base":"https://b.test","retries":2}}',
+            "--otp-resend-path", "/api/accounts/resend",
+            "--otp-resend-method", "POST",
+            "--otp-resend-body-json", '{"email":"{email}"}',
+        ],
+    )
+    rc = mod.main()
+    assert rc == 0
+    mail = captured["cfg"].mail
+    assert mail.providers == ("prov_b", "prov_a", "prov_c")
+    assert mail.provider_options_by_provider == {
+        "prov_a": {"domain": "a.test"},
+        "prov_b": {"api_base": "https://b.test", "retries": 2},
+    }
+    assert mail.resend_path == "/api/accounts/resend"
+    assert mail.resend_method == "POST"
+    assert mail.resend_body_template == {"email": "{email}"}
+    out = json.loads(capsys.readouterr().out)
+    assert out["success"] is True
+
+    # Invalid --mail-provider-options-json returns exit code 1
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "create_account.py",
+            "--proxy", "http://proxy.local:8080",
+            "--mail-provider-options-json", '{"prov_a":"not-an-object"}',
+        ],
+    )
+    assert mod.main() == 1
+    assert "invalid --mail-provider-options-json" in capsys.readouterr().err
+
+
+def test_fastapi_account_create_body_wires_mail_providers_and_options_json(monkeypatch):
+    import asyncio
+    from api_python import main as app_main
+    from api_python.main import AccountCreateBody, _parse_mail_provider_options_json
+
+    body_str = AccountCreateBody(
+        email="",
+        otp_mode="api",
+        mail_providers=["prov_b", "prov_a"],
+        mail_provider_options_json='{"prov_a":{"domain":"a.test"},"prov_b":{"api_base":"https://b.test"}}',
+    )
+    assert body_str.mail_providers == ["prov_b", "prov_a"]
+    assert _parse_mail_provider_options_json(body_str.mail_provider_options_json) == {
+        "prov_a": {"domain": "a.test"},
+        "prov_b": {"api_base": "https://b.test"},
+    }
+
+    body_dict = AccountCreateBody(
+        email="",
+        otp_mode="api",
+        mail_providers=["prov_x", "prov_y"],
+        mail_provider_options_json={"prov_x": {"domain": "x.test"}},
+    )
+    assert _parse_mail_provider_options_json(body_dict.mail_provider_options_json) == {
+        "prov_x": {"domain": "x.test"},
+    }
+
+    with pytest.raises(ValueError, match="JSON object"):
+        _parse_mail_provider_options_json('["not-a-dict"]')
+    with pytest.raises(ValueError, match="JSON object"):
+        _parse_mail_provider_options_json('{"prov_a": 123}')
+
+    captured: dict = {}
+
+    def fake_register(cfg):
+        captured["cfg"] = cfg
+        return {"success": True, "email": "done@b.test", "access_token": "tok_api"}
+
+    monkeypatch.setattr(app_main, "require_user", lambda _req: "owner")
+    monkeypatch.setattr(app_main, "require_csrf", lambda _req: None)
+    monkeypatch.setattr(app_main, "register_account", fake_register)
+
+    resp = asyncio.run(
+        app_main.account_create(
+            SimpleNamespace(),
+            AccountCreateBody(
+                email="",
+                proxy="http://proxy.local:8080",
+                otp_mode="api",
+                mail_providers=["prov_b", "prov_a"],
+                mail_provider_options_json='{"prov_b":{"api_base":"https://b.test"},"prov_a":{"domain":"a.test"}}',
+            ),
+        )
+    )
+    assert resp["success"] is True
+    assert captured["cfg"].mail.providers == ("prov_b", "prov_a")
+    assert captured["cfg"].mail.provider_options_by_provider == {
+        "prov_b": {"api_base": "https://b.test"},
+        "prov_a": {"domain": "a.test"},
+    }
