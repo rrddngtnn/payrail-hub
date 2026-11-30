@@ -16,9 +16,15 @@ import re
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
+
+try:
+    from . import request_ledger
+except ImportError:
+    import request_ledger  # type: ignore[no-redef]
 
 CF_COOKIE_NAMES: tuple[str, ...] = ("cf_clearance", "__cf_bm", "_cfuvid", "__cflb")
 DEFAULT_MAX_AGE_SECONDS: float = 300.0
@@ -940,4 +946,23 @@ def collect_jsd_ship(
         max_age_sec=max_age_sec,
         check_freshness=False,
         force=force,
+    )
+
+
+def process_ship_result(
+    ship_path: str | Path,
+    session: Any = None,
+    base_url: str = "",
+    extra_headers: Mapping[str, Any] | None = None,
+    allowed_cookie_names: Iterable[str] | None = None,
+    replay: bool = False,
+) -> dict[str, Any]:
+    """Delegate local ship-ledger processing to ``request_ledger.process_ledger``."""
+    return request_ledger.process_ledger(
+        ship_path,
+        session=session,
+        base_url=base_url,
+        extra_headers=extra_headers,
+        allowed_cookie_names=allowed_cookie_names,
+        replay=replay,
     )

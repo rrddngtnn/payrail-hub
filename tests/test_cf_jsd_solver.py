@@ -507,3 +507,90 @@ def test_collect_jsd_ship_with_mocked_session_and_subprocess(monkeypatch):
         "https://auth.openai.com/log-in",
         "https://auth.openai.com/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js",
     ]
+
+
+def test_process_ship_result_delegates_and_defaults_replay_false(tmp_path, monkeypatch):
+    ledger_path = tmp_path / "ship.json"
+    ledger_path.write_text(
+        json.dumps(
+            [
+                {"m": "POST", "u": "/v1/events", "h": {"X-Local": "1"}, "b": "payload-1", "at": 10},
+                {"m": "GET", "u": "/v1/status", "h": {}, "b": None, "at": 11},
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeSession:
+        def __init__(self):
+            self.calls: list[dict] = []
+
+        def request(self, method, url, headers=None, data=None):
+            self.calls.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers or {}),
+                    "data": data,
+                }
+            )
+            return SimpleNamespace(
+                headers={"Set-Cookie": "alpha=1; Path=/, beta=2; Path=/"}
+            )
+
+    delegated_calls: list[dict] = []
+    delegated_results: list[dict] = []
+    real_process_ledger = cf_jsd_solver.request_ledger.process_ledger
+
+    def _spy_process_ledger(path, **kwargs):
+        delegated_calls.append({"path": path, **kwargs})
+        out = real_process_ledger(path, **kwargs)
+        delegated_results.append(out)
+        return out
+
+    monkeypatch.setattr(cf_jsd_solver.request_ledger, "process_ledger", _spy_process_ledger)
+
+    # Default call: delegates all arguments and keeps replay=False (no session calls).
+    session = _FakeSession()
+    res_default = cf_jsd_solver.process_ship_result(
+        ledger_path,
+        session=session,
+        base_url="https://example.test",
+        extra_headers={"X-Client": "unit-test"},
+        allowed_cookie_names=["alpha"],
+    )
+
+    assert len(delegated_calls) == 1
+    assert delegated_calls[0] == {
+        "path": ledger_path,
+        "session": session,
+        "base_url": "https://example.test",
+        "extra_headers": {"X-Client": "unit-test"},
+        "allowed_cookie_names": ["alpha"],
+        "replay": False,
+    }
+    assert res_default is delegated_results[0]
+    assert session.calls == []
+    assert res_default["replayed"] == 0
+    assert res_default["cookies"] == {}
+    assert [rec["u"] for rec in res_default["records"]] == [
+        "https://example.test/v1/events",
+        "https://example.test/v1/status",
+    ]
+    assert res_default["records"][0]["h"] == {"X-Local": "1", "X-Client": "unit-test"}
+
+    # Explicit replay=True delegates unchanged and returns helper dict unchanged.
+    res_replay = cf_jsd_solver.process_ship_result(
+        ledger_path,
+        session=session,
+        base_url="https://example.test",
+        extra_headers={"X-Client": "unit-test"},
+        allowed_cookie_names=["alpha"],
+        replay=True,
+    )
+    assert len(delegated_calls) == 2
+    assert delegated_calls[1]["replay"] is True
+    assert res_replay is delegated_results[1]
+    assert res_replay["replayed"] == 2
+    assert len(session.calls) == 2
+    assert res_replay["cookies"] == {"alpha": "1"}
