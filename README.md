@@ -41,10 +41,13 @@ payrail-hub/
   data/                # SQLite database (gitignored)
   run-output/          # job debug artifacts (gitignored)
   api_python/          # FastAPI application package
+    http_client.py     # curl_cffi Chrome client, locale defaults, and request headers
     identity.py        # locale-aware autofill billing identity
+    proxy_routing.py   # proxy resolution and region rewriting helpers
     rails.py           # rail registration & routing contract
     rail_specs.py      # per-rail parameters (country, currency, method type)
     response_alias.py  # additive schema-compatible response aliases
+    session_auth.py    # token normalization, cookie reassembly, and JWT claim parsing
     upi_link_service.py  # UPI rail + shared extraction engine
     ideal_link_service.py  # iDEAL rail (NL/EUR)
     pix_link_service.py    # Pix rail (BR/BRL)

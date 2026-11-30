@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from api_python import upi_link_service as svc  # noqa: E402
+from api_python import http_client, upi_link_service as svc  # noqa: E402
 from api_python.rail_specs import GOPAY_SPEC  # noqa: E402
 
 
@@ -25,7 +25,7 @@ class _FakeClient:
 
 
 def test_apply_proxy_empty_string_clears_base_proxy():
-    client = svc.UpiHttpClient("http://user:pass@example.invalid:8080", region="ID")
+    client = http_client.UpiHttpClient("http://user:pass@example.invalid:8080", region="ID")
     try:
         assert client.proxy == "http://user:pass@example.invalid:8080"
         assert client._apply_proxy("") == ""

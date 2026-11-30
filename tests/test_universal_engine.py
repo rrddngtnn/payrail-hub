@@ -108,7 +108,7 @@ def test_spec_amount_max_and_promo_overrides():
 
 
 def test_http_client_country_locales():
-    from api_python.upi_link_service import UpiHttpClient
+    from api_python.http_client import UpiHttpClient
 
     for cc, expected_locale in (("IN", "en-IN"), ("NL", "en-NL"), ("BR", "pt-BR"), ("ID", "en-ID"), ("VN", "vi-VN")):
         c = UpiHttpClient("", region=cc)
