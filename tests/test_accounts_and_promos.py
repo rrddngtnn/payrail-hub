@@ -837,3 +837,313 @@ def test_fetch_otp_imap_uid_path_and_sequence_fallback(monkeypatch):
 
     monkeypatch.setattr(account_factory.imaplib, "IMAP4_SSL", FakeSeqImap)
     assert fetch_otp_imap(cfg, "demo@example.com", since_ts=time.time()) == "864209"
+
+
+def test_build_authorize_url_preserves_server_params_and_local_pkce_rules():
+    from urllib.parse import parse_qs, urlparse
+
+    # 1. Server-issued NextAuth params must never be overwritten
+    server_url = (
+        "https://auth.openai.com/oauth/authorize"
+        "?client_id=server_client_1"
+        "&redirect_uri=https%3A%2F%2Fchatgpt.com%2Fapi%2Fauth%2Fcallback%2Fopenai"
+        "&scope=openid+profile"
+        "&code_challenge=SERVER_CHALLENGE_XYZ"
+        "&code_challenge_method=S256"
+        "&state=server_state_99"
+    )
+    built, verifier = account_factory._build_authorize_url(
+        server_url, email="alice@example.com", is_nextauth=True
+    )
+    q = parse_qs(urlparse(built).query)
+    assert q["client_id"] == ["server_client_1"]
+    assert q["redirect_uri"] == ["https://chatgpt.com/api/auth/callback/openai"]
+    assert q["scope"] == ["openid profile"]
+    assert q["code_challenge"] == ["SERVER_CHALLENGE_XYZ"]
+    assert q["code_challenge_method"] == ["S256"]
+    assert q["state"] == ["server_state_99"]
+    assert q["login_hint"] == ["alice@example.com"]
+    assert q["screen_hint"] == ["signup"]
+    assert verifier == ""
+
+    # 2. NextAuth URL with state but no code_challenge must NOT inject orphaned local PKCE
+    state_only_url = "https://auth.openai.com/oauth/authorize?state=nextauth_state_1"
+    built2, verifier2 = account_factory._build_authorize_url(
+        state_only_url, email="alice@example.com", is_nextauth=True
+    )
+    q2 = parse_qs(urlparse(built2).query)
+    assert q2["state"] == ["nextauth_state_1"]
+    assert q2["client_id"] == [account_factory.CLIENT_ID]
+    assert "code_challenge" not in q2
+    assert verifier2 == ""
+
+    # 3. Direct authorize flow (no NextAuth state) generates and retains local PKCE verifier
+    direct_url = "https://auth.openai.com/oauth/authorize"
+    built3, verifier3 = account_factory._build_authorize_url(
+        direct_url, email="direct@example.com", is_nextauth=False
+    )
+    q3 = parse_qs(urlparse(built3).query)
+    assert verifier3 and len(verifier3) >= 32
+    assert q3["code_challenge"][0] != ""
+    assert q3["code_challenge_method"] == ["S256"]
+
+
+def test_header_scoping_sec_fetch_sec_ch_ua_host_check_and_region_locale():
+    # Exact host check (no suffix spoofing)
+    assert account_factory._is_chatgpt_host("chatgpt.com") is True
+    assert account_factory._is_chatgpt_host("sub.chatgpt.com") is True
+    assert account_factory._is_chatgpt_host("CHATGPT.COM.") is True
+    assert account_factory._is_chatgpt_host("evilchatgpt.com") is False
+    assert account_factory._is_chatgpt_host("chatgpt.com.evil.org") is False
+
+    # Region locale mapping
+    assert account_factory._region_locale_defaults("ID") == ("en-ID,id;q=0.9,en;q=0.8", "en-ID")
+    assert account_factory._region_locale_defaults("VN") == ("vi-VN,vi;q=0.9,en;q=0.8", "vi-VN")
+    assert account_factory._region_locale_defaults("SG") == ("en-SG,en;q=0.9", "en-SG")
+    assert account_factory._region_locale_defaults("") == ("en-US,en;q=0.9", "en-US")
+
+    base = {
+        "accept-language": "en-ID,id;q=0.9,en;q=0.8",
+        "user-agent": "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
+        "referer": "https://chatgpt.com/auth/login",
+    }
+
+    # Navigation to /auth/login has document sec-fetch, sec-ch-ua, and NO oai-device-id / x-openai-target-*
+    nav = account_factory._chatgpt_navigation_headers(base)
+    assert nav["sec-fetch-dest"] == "document"
+    assert nav["sec-fetch-mode"] == "navigate"
+    assert nav["sec-fetch-site"] == "none"
+    assert "sec-ch-ua" in nav and nav["sec-ch-ua-mobile"] == "?0"
+    assert "oai-device-id" not in nav
+    assert "x-openai-target-path" not in nav
+
+    # NextAuth API path gets JSON sec-fetch + oai-device-id, but NOT x-openai-target-*
+    csrf_hdrs = account_factory._chatgpt_api_headers(base, "/api/auth/csrf", device_id="did-1")
+    assert csrf_hdrs["sec-fetch-dest"] == "empty"
+    assert csrf_hdrs["sec-fetch-mode"] == "cors"
+    assert csrf_hdrs["sec-fetch-site"] == "same-origin"
+    assert csrf_hdrs["oai-device-id"] == "did-1"
+    assert "x-openai-target-path" not in csrf_hdrs
+    assert "x-openai-target-route" not in csrf_hdrs
+
+    # /backend-api/ path gets BOTH oai-device-id and x-openai-target-*
+    be_hdrs = account_factory._chatgpt_api_headers(base, "/backend-api/me", device_id="did-1")
+    assert be_hdrs["oai-device-id"] == "did-1"
+    assert be_hdrs["x-openai-target-path"] == "/backend-api/me"
+    assert be_hdrs["x-openai-target-route"] == "/backend-api/me"
+
+    # Hop to spoofed host never receives oai-device-id or x-openai-target-*
+    spoof_hop = account_factory._hop_headers("https://evilchatgpt.com/backend-api/me", base, "did-1")
+    assert "oai-device-id" not in spoof_hop
+    assert "x-openai-target-path" not in spoof_hop
+    assert "origin" not in spoof_hop
+    assert spoof_hop["sec-fetch-dest"] == "document"
+    assert spoof_hop["sec-fetch-mode"] == "navigate"
+
+    # Hop to callback path on chatgpt.com must NOT receive oai-device-id or x-openai-target-*
+    cb_hop = account_factory._hop_headers("https://chatgpt.com/api/auth/callback/openai?code=abc", base, "did-1")
+    assert "oai-device-id" not in cb_hop
+    assert "x-openai-target-path" not in cb_hop
+
+
+def test_w3c_traceparent_and_datadog_alignment():
+    import re
+
+    hdrs = account_factory._auth_call_headers(
+        {"user-agent": "Mozilla/5.0 Chrome/131.0.0.0", "oai-device-id": "should-be-stripped"},
+        "nav_trace_1",
+    )
+    assert "oai-device-id" not in hdrs
+    assert hdrs["sec-fetch-dest"] == "empty"
+    assert hdrs["sec-fetch-mode"] == "cors"
+    assert hdrs["sec-fetch-site"] == "same-origin"
+    assert "sec-ch-ua" in hdrs
+
+    tp = hdrs["traceparent"]
+    m = re.fullmatch(r"00-([0-9a-f]{32})-([0-9a-f]{16})-01", tp)
+    assert m is not None, tp
+    trace_hex, parent_hex = m.group(1), m.group(2)
+    assert int(trace_hex, 16) > 0
+    assert int(parent_hex, 16) > 0
+    assert str(int(trace_hex, 16)) == hdrs["x-datadog-trace-id"]
+    assert str(int(parent_hex, 16)) == hdrs["x-datadog-parent-id"]
+    assert hdrs["tracestate"] == "dd=s:1;o:rum"
+
+
+def test_otp_extraction_ignores_address_id_keys_strips_html_and_prioritizes_labeled():
+    payload = {
+        "email": "user111222@example.com",
+        "address": "addr222333@example.com",
+        "from": "noreply333444@openai.com",
+        "to": "inbox444555@example.com",
+        "sender": "sender555666@openai.com",
+        "recipient": "recip666777@example.com",
+        "messageid": "777888",
+        "message-id": "<888999@mail.openai.com>",
+        "uid": "999000",
+        "html": (
+            "<style>.btn{color:#123456;background:#654321;}</style>"
+            "<script>window.trackId = 246810;</script>"
+            "<div>Reference 102030</div>"
+            "<p>Your ChatGPT verification code is <strong>491827</strong>.</p>"
+        ),
+    }
+    assert account_factory._find_code(payload) == "491827"
+
+    # When only ignored metadata keys have 6-digit numbers, must return ""
+    only_meta = {
+        "email": "user111222@example.com",
+        "from": "333444@openai.com",
+        "to": "444555@example.com",
+        "sender": "555666@openai.com",
+        "recipient": "666777@example.com",
+        "messageid": "777888",
+        "message-id": "<888999@mail>",
+        "uid": 999000,
+    }
+    assert account_factory._find_code(only_meta) == ""
+
+
+def test_poll_session_ready_waits_for_secure_session_cookie_and_reassembles_chunks(monkeypatch):
+    monkeypatch.setattr(account_factory.time, "sleep", lambda _s: None)
+
+    class FakeJar:
+        def __init__(self):
+            self._items: dict[str, str] = {}
+
+        def items(self):
+            return list(self._items.items())
+
+    class FakeResp:
+        def __init__(self, status_code=200, json_data=None, headers=None):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.headers = headers or {}
+
+        def json(self):
+            return self._json
+
+    class PollingSession:
+        def __init__(self):
+            self.cookies = FakeJar()
+            self.calls = 0
+
+        def get(self, url, headers=None, proxies=None, timeout=25):
+            self.calls += 1
+            if self.calls == 1:
+                # Round 1: accessToken present but __Secure-next-auth.session-token not set yet
+                return FakeResp(200, {"accessToken": "tok_round_1"})
+            if self.calls == 2:
+                # Round 2: chunked __Secure-next-auth.session-token arrives
+                self.cookies._items["__Secure-next-auth.session-token.1"] = "PART_B"
+                self.cookies._items["__Secure-next-auth.session-token.0"] = "PART_A"
+                return FakeResp(200, {"accessToken": "tok_round_2"})
+            raise AssertionError("should have stopped polling once session cookie existed")
+
+    sess = PollingSession()
+    data, access_token, session_token, status = account_factory._poll_session_ready(
+        sess,
+        base_headers={"user-agent": "Mozilla/5.0 Chrome/131.0.0.0", "accept-language": "en-ID,id;q=0.9"},
+        device_id="did-poll-1",
+        proxies=None,
+        max_rounds=4,
+        delay_sec=0.01,
+    )
+    assert sess.calls == 2
+    assert status == 200
+    assert access_token == "tok_round_2"
+    assert session_token == "PART_APART_B"
+    assert data["accessToken"] == "tok_round_2"
+
+
+def test_register_account_forwards_region_language_to_sentinel(monkeypatch):
+    expected_token = _valid_jwt(email="iduser@example.com", account_id="acct_id_01")
+    sentinel_calls: list[dict] = []
+    seen_gets: list[tuple[str, dict]] = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, *, json_data=None, text="", headers=None, url=""):
+            self.status_code = status_code
+            self._json_data = json_data
+            self.text = text if text else (json.dumps(json_data) if json_data is not None else "")
+            self.headers = headers or {}
+            self.url = url
+
+        def json(self):
+            return self._json_data if self._json_data is not None else json.loads(self.text or "{}")
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs):
+            self.headers = {"User-Agent": "Mozilla/5.0 Chrome/131.0.0.0"}
+
+        def get(self, url, headers=None, proxies=None, timeout=20, allow_redirects=True):
+            seen_gets.append((url, dict(headers or {})))
+            if url.endswith("/auth/login"):
+                return FakeResp(200, text="ok", url=url)
+            if url.endswith("/api/auth/csrf"):
+                return FakeResp(200, json_data={"csrfToken": "csrf_id"}, url=url)
+            if "auth.openai.com/oauth/authorize" in url:
+                return FakeResp(200, text="pw", url="https://auth.openai.com/create-account/password")
+            if url.endswith("/api/accounts/email-otp/send"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/auth/session"):
+                return FakeResp(
+                    200,
+                    json_data={"accessToken": expected_token, "sessionToken": "sess_id_1"},
+                    headers={"set-cookie": "__Secure-next-auth.session-token=cookie_id_1; Path=/; Secure"},
+                    url=url,
+                )
+            return FakeResp(200, text="ok", url=url)
+
+        def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
+            if url.endswith("/api/auth/signin/openai"):
+                return FakeResp(
+                    200,
+                    json_data={
+                        "url": (
+                            "https://auth.openai.com/oauth/authorize"
+                            "?client_id=srv_cid&code_challenge=SRV_CH&code_challenge_method=S256&state=srv_st"
+                        )
+                    },
+                    url=url,
+                )
+            if url.endswith("/api/accounts/user/register"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/email-otp/validate"):
+                return FakeResp(200, json_data={"ok": True}, url=url)
+            if url.endswith("/api/accounts/create_account"):
+                return FakeResp(
+                    200,
+                    json_data={"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=cb_1"},
+                    url=url,
+                )
+            raise AssertionError(f"Unexpected POST {url}")
+
+        def close(self):
+            pass
+
+    import curl_cffi.requests as curl_requests
+
+    def _capture_sentinel(*args, **kwargs):
+        sentinel_calls.append(dict(kwargs))
+        return {"token": "", "so_token": "", "oai_sc": "", "headers": {}, "flow": kwargs.get("flow", "")}
+
+    monkeypatch.setattr(curl_requests, "Session", FakeSession)
+    monkeypatch.setattr(account_factory, "_sentinel_context", _capture_sentinel)
+    monkeypatch.setattr(account_factory, "wait_for_otp", lambda *a, **kw: "123456")
+
+    out = register_account(
+        RegistrationConfig(
+            email="iduser@example.com",
+            password="Password!123",
+            region="VN",
+            mail=MailConfig(mode="manual", otp="123456"),
+        )
+    )
+    assert out["success"] is True
+    assert out["session_token"] == "cookie_id_1"
+    assert "pkce_verifier" not in out
+    assert sentinel_calls and all(c["language"] == "vi-VN" for c in sentinel_calls)
+    assert all(c["accept_language"] == "vi-VN,vi;q=0.9,en;q=0.8" for c in sentinel_calls)
+    auth_gets = [u for u, _ in seen_gets if "auth.openai.com/oauth/authorize" in u]
+    assert auth_gets and "client_id=srv_cid" in auth_gets[0] and "code_challenge=SRV_CH" in auth_gets[0]

@@ -7,6 +7,7 @@ straight into the existing precheck/extraction engine.
 """
 from __future__ import annotations
 
+import html as html_lib
 import imaplib
 import json
 import random
@@ -20,18 +21,38 @@ from email.parser import BytesParser
 from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
+try:  # package import
+    from .session_auth import SESSION_COOKIE_NAMES, _reassemble_chunked_session_cookies
+except ImportError:  # flat import
+    from session_auth import SESSION_COOKIE_NAMES, _reassemble_chunked_session_cookies
+
 AUTH_ORIGIN = "https://auth.openai.com"
 CHATGPT_ORIGIN = "https://chatgpt.com"
 CALLBACK_URL = f"{CHATGPT_ORIGIN}/api/auth/callback/openai"
 CLIENT_ID = "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"
 SCOPE = "openid email profile offline_access model.request model.read organization.read organization.write"
 
-_OTP_RE = re.compile(r"\b(\d{6})\b")
+_OTP_RE = re.compile(r"(?<!#)\b(\d{6})\b")
+_LABELED_OTP_RE = re.compile(
+    r"(?:verification\s+code|verify\s+code|one[- ]time\s+(?:code|passcode|password)|"
+    r"security\s+code|chatgpt\s+code|openai\s+code|login\s+code|sign[- ]?in\s+code|"
+    r"passcode|otp|your\s+code|code)"
+    r"(?:\s+is)?[\s:=#\-]*(\d{6})\b",
+    re.I,
+)
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.I | re.S)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_CHROME_MAJOR_RE = re.compile(r"Chrome/(\d+)")
 _NAV_ID_RE = re.compile(r'(?:documentNavigationId|navigationId)["\']?\s*[:=]\s*["\']([A-Za-z0-9._-]{4,128})["\']', re.I)
 _SAFE_NAV_ID_RE = re.compile(r"^[A-Za-z0-9._-]{4,128}$")
 _IGNORED_CODE_KEYS = frozenset({
-    "id", "message_id", "msgid", "status", "status_code", "timestamp", "created_at",
-    "updated_at", "received_at", "receiveddatetime", "port", "count", "total", "code_id",
+    "id", "uid", "uuid", "message_id", "messageid", "message-id", "msgid",
+    "status", "status_code", "timestamp", "created_at", "updated_at",
+    "received_at", "receiveddatetime", "port", "count", "total", "code_id",
+    "email", "address", "from", "to", "sender", "recipient", "recipients",
+    "torecipients", "from_address", "to_address", "sender_email",
+    "recipient_email", "mail_from", "delivered_to",
 })
 _CODE_KEYS = (
     "verification_code", "verificationcode", "verify_code", "verifycode", "mail_code",
@@ -40,12 +61,30 @@ _CODE_KEYS = (
 _TEXT_KEYS = (
     "bodypreview", "text_content", "html_content", "content", "text", "html", "raw", "body", "message", "subject",
 )
-_MESSAGE_ID_KEYS = frozenset({"message_id", "msgid", "id"})
+_MESSAGE_ID_KEYS = frozenset({"message_id", "messageid", "message-id", "msgid", "id", "uid"})
 _SENDER_KEYS = frozenset({"from", "sender", "from_address", "sender_email", "mail_from"})
 _RECIPIENT_KEYS = frozenset({
     "to", "recipient", "recipients", "torecipients", "to_address", "recipient_email", "email", "delivered_to",
 })
 _COOKIE_DOMAINS = ("chatgpt.com", ".openai.com")
+_CHATGPT_TARGET_PATH_PREFIXES = ("/api/auth/", "/backend-api/", "/public-api/")
+_REGION_LOCALES = {
+    "IN": ("en-IN,en;q=0.9,hi;q=0.8", "en-IN"),
+    "VN": ("vi-VN,vi;q=0.9,en;q=0.8", "vi-VN"),
+    "NL": ("en-NL,nl;q=0.9,en;q=0.8", "en-NL"),
+    "BR": ("pt-BR,pt;q=0.9,en;q=0.8", "pt-BR"),
+    "ID": ("en-ID,id;q=0.9,en;q=0.8", "en-ID"),
+    "PH": ("en-PH,en;q=0.9", "en-PH"),
+    "TH": ("th-TH,th;q=0.9,en;q=0.8", "th-TH"),
+    "US": ("en-US,en;q=0.9", "en-US"),
+    "GB": ("en-GB,en;q=0.9", "en-GB"),
+    "DE": ("de-DE,de;q=0.9,en;q=0.8", "de-DE"),
+    "FR": ("fr-FR,fr;q=0.9,en;q=0.8", "fr-FR"),
+    "JP": ("ja-JP,ja;q=0.9,en;q=0.8", "ja-JP"),
+    "KR": ("ko-KR,ko;q=0.9,en;q=0.8", "ko-KR"),
+}
+_SESSION_POLL_ROUNDS = 5
+_SESSION_POLL_DELAY_SEC = 0.4
 _FIRST_NAMES = ("Aarav", "Dewi", "Lars", "Maya", "Rizky", "Sanne", "Arjun", "Linh", "Noah", "Priya")
 _LAST_NAMES = ("Sharma", "Santoso", "Jansen", "Nguyen", "Patel", "Wijaya", "Visser", "Kumar", "Hartono", "Silva")
 
@@ -179,6 +218,37 @@ def _dict_rejected_by_filters(
     return False
 
 
+def _strip_html_for_otp(text: str) -> str:
+    raw = str(text or "")
+    if not raw:
+        return ""
+    if "<" in raw:
+        raw = _SCRIPT_STYLE_RE.sub(" ", raw)
+        raw = _HTML_COMMENT_RE.sub(" ", raw)
+        raw = _HTML_TAG_RE.sub(" ", raw)
+    return html_lib.unescape(raw)
+
+
+def _extract_code_from_text(
+    text: str,
+    *,
+    excluded: tuple[str, ...] = (),
+    baseline: str = "",
+) -> str:
+    cleaned = _strip_html_for_otp(text)
+    if not cleaned:
+        return ""
+    for match in _LABELED_OTP_RE.finditer(cleaned):
+        allowed = _code_allowed(match.group(1), excluded=excluded, baseline=baseline)
+        if allowed:
+            return allowed
+    for match in _OTP_RE.finditer(cleaned):
+        allowed = _code_allowed(match.group(1), excluded=excluded, baseline=baseline)
+        if allowed:
+            return allowed
+    return ""
+
+
 def _find_code(
     value: Any,
     *,
@@ -196,11 +266,7 @@ def _find_code(
             return _code_allowed(str(value), excluded=excluded, baseline=baseline)
         return ""
     if isinstance(value, str):
-        for match in _OTP_RE.finditer(value):
-            allowed = _code_allowed(match.group(1), excluded=excluded, baseline=baseline)
-            if allowed:
-                return allowed
-        return ""
+        return _extract_code_from_text(value, excluded=excluded, baseline=baseline)
     seen_ids = {str(x).strip().lower().strip("<>") for x in (seen_message_ids or ()) if str(x).strip()}
     sender_needle = str(sender_contains or "").strip().lower()
     recipient_needle = str(recipient_contains or "").strip().lower()
@@ -552,23 +618,118 @@ def _update_oai_sc_cookie(session: Any, oai_sc: str) -> None:
             pass
 
 
+def _region_locale_defaults(region: str) -> tuple[str, str]:
+    cc = str(region or "").strip().upper()
+    if cc in _REGION_LOCALES:
+        return _REGION_LOCALES[cc]
+    if len(cc) == 2 and cc.isalpha():
+        return (f"en-{cc},en;q=0.9", f"en-{cc}")
+    return ("en-US,en;q=0.9", "en-US")
+
+
+def _sec_ch_ua_headers(user_agent: str) -> dict[str, str]:
+    match = _CHROME_MAJOR_RE.search(str(user_agent or ""))
+    major = match.group(1) if match else "131"
+    if major == "131":
+        brand = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"'
+    else:
+        brand = f'"Chromium";v="{major}", "Google Chrome";v="{major}", "Not.A/Brand";v="99"'
+    return {
+        "sec-ch-ua": brand,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+    }
+
+
+def _is_chatgpt_host(host: str) -> bool:
+    h = str(host or "").strip().lower().rstrip(".")
+    return h == "chatgpt.com" or h.endswith(".chatgpt.com")
+
+
+def _is_allowed_chatgpt_device_id_path(path: str) -> bool:
+    p = str(path or "").strip()
+    return p.startswith(("/backend-api/", "/public-api/", "/api/auth/csrf", "/api/auth/signin", "/api/auth/session"))
+
+
+def _is_allowed_chatgpt_target_path(path: str) -> bool:
+    p = str(path or "").strip()
+    return p.startswith(("/backend-api/", "/public-api/"))
+
+
+def _build_authorize_url(
+    auth_url: str,
+    *,
+    email: str = "",
+    is_nextauth: bool = True,
+) -> tuple[str, str]:
+    """Backfill missing OAuth authorize parameters without overwriting server-issued values.
+
+    Returns ``(authorize_url, local_pkce_verifier)``. Local PKCE is generated and
+    returned only for direct ``auth.openai.com/oauth/authorize`` flows where the
+    server did not issue ``code_challenge`` or NextAuth callback ``state``.
+    """
+    parsed = urlparse(str(auth_url or "").strip())
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+
+    if not query.get("client_id"):
+        query["client_id"] = CLIENT_ID
+    if not query.get("redirect_uri"):
+        query["redirect_uri"] = CALLBACK_URL
+    if not query.get("response_type"):
+        query["response_type"] = "code"
+    if not query.get("scope"):
+        query["scope"] = SCOPE
+    if email and not query.get("login_hint"):
+        query["login_hint"] = email
+    if not query.get("screen_hint"):
+        query["screen_hint"] = "signup"
+
+    local_pkce_verifier = ""
+    has_server_state = bool(str(query.get("state") or "").strip())
+    if not query.get("code_challenge"):
+        if not (is_nextauth and has_server_state):
+            local_pkce_verifier, challenge = _pkce()
+            query["code_challenge"] = challenge
+            if not query.get("code_challenge_method"):
+                query["code_challenge_method"] = "S256"
+    elif not query.get("code_challenge_method"):
+        query["code_challenge_method"] = "S256"
+
+    return urlunparse(parsed._replace(query=urlencode(query))), local_pkce_verifier
+
+
+def _generate_trace_headers() -> dict[str, str]:
+    """Generate aligned W3C traceparent (32-hex trace-id, 16-hex parent-id, non-zero) and Datadog headers."""
+    trace_lo = random.randint(1, (1 << 63) - 1)
+    parent_lo = random.randint(1, (1 << 63) - 1)
+    trace_hex = f"{trace_lo:032x}"
+    parent_hex = f"{parent_lo:016x}"
+    return {
+        "x-datadog-trace-id": str(trace_lo),
+        "x-datadog-parent-id": str(parent_lo),
+        "x-datadog-origin": "rum",
+        "x-datadog-sampling-priority": "1",
+        "traceparent": f"00-{trace_hex}-{parent_hex}-01",
+        "tracestate": "dd=s:1;o:rum",
+    }
+
+
 def _auth_call_headers(base: dict[str, str], navigation_id: str) -> dict[str, str]:
     hdrs = dict(base)
-    for key in ("oai-device-id", "oai-session-id"):
+    for key in (
+        "oai-device-id", "oai-session-id", "x-openai-target-path", "x-openai-target-route",
+        "sec-fetch-user", "upgrade-insecure-requests",
+    ):
         hdrs.pop(key, None)
+    hdrs["accept"] = "application/json, text/plain, */*"
+    hdrs["sec-fetch-dest"] = "empty"
+    hdrs["sec-fetch-mode"] = "cors"
+    hdrs["sec-fetch-site"] = "same-origin"
+    hdrs.update(_sec_ch_ua_headers(hdrs.get("user-agent", "")))
     hdrs["x-access-flow-invocation-id"] = str(uuid.uuid4())
     nav = str(navigation_id or uuid.uuid4()).strip()
     hdrs["x-openai-document-navigation-id"] = nav if _SAFE_NAV_ID_RE.match(nav) else str(uuid.uuid4())
-    trace_lo = random.getrandbits(63)
-    parent_lo = random.getrandbits(63)
-    trace_hex = f"{trace_lo:016x}"
-    parent_hex = f"{parent_lo:016x}"
-    hdrs["x-datadog-trace-id"] = str(trace_lo)
-    hdrs["x-datadog-parent-id"] = str(parent_lo)
-    hdrs["x-datadog-origin"] = "rum"
-    hdrs["x-datadog-sampling-priority"] = "1"
-    hdrs["traceparent"] = f"00-{trace_hex}-{parent_hex}-01"
-    hdrs["tracestate"] = "dd=s:1;o:rum"
+    hdrs.update(_generate_trace_headers())
     return hdrs
 
 
@@ -579,11 +740,41 @@ def _navigation_id_from_html(text: str, override: str = "") -> str:
     return str(match.group(1)).strip() if match else str(uuid.uuid4())
 
 
-def _chatgpt_api_headers(base: dict[str, str], path: str) -> dict[str, str]:
-    hdrs = dict(base)
+def _chatgpt_api_headers(base: dict[str, str], path: str, *, device_id: str = "") -> dict[str, str]:
+    hdrs = {k: v for k, v in base.items() if k not in {
+        "oai-device-id", "oai-session-id", "x-openai-target-path", "x-openai-target-route",
+        "sec-fetch-user", "upgrade-insecure-requests",
+    }}
+    hdrs["accept"] = "application/json, text/plain, */*"
     hdrs["origin"] = CHATGPT_ORIGIN
-    hdrs["x-openai-target-path"] = path
-    hdrs["x-openai-target-route"] = path
+    hdrs["sec-fetch-dest"] = "empty"
+    hdrs["sec-fetch-mode"] = "cors"
+    hdrs["sec-fetch-site"] = "same-origin"
+    hdrs.update(_sec_ch_ua_headers(hdrs.get("user-agent", "")))
+    eff_device_id = str(device_id or base.get("oai-device-id") or "").strip()
+    if eff_device_id and _is_allowed_chatgpt_device_id_path(path):
+        hdrs["oai-device-id"] = eff_device_id
+    if _is_allowed_chatgpt_target_path(path):
+        hdrs["x-openai-target-path"] = path
+        hdrs["x-openai-target-route"] = path
+    return hdrs
+
+
+def _chatgpt_navigation_headers(base: dict[str, str], referer: str = "") -> dict[str, str]:
+    hdrs = {k: v for k, v in base.items() if k not in {
+        "origin", "oai-device-id", "oai-session-id", "x-openai-target-path", "x-openai-target-route",
+    }}
+    hdrs["accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    hdrs["sec-fetch-dest"] = "document"
+    hdrs["sec-fetch-mode"] = "navigate"
+    hdrs["sec-fetch-site"] = "same-origin" if referer and _is_chatgpt_host(urlparse(referer).hostname or "") else "none"
+    hdrs["sec-fetch-user"] = "?1"
+    hdrs["upgrade-insecure-requests"] = "1"
+    hdrs.update(_sec_ch_ua_headers(hdrs.get("user-agent", "")))
+    if referer:
+        hdrs["referer"] = referer
+    else:
+        hdrs.pop("referer", None)
     return hdrs
 
 
@@ -591,25 +782,170 @@ def _auth_navigation_headers(base: dict[str, str], referer: str) -> dict[str, st
     hdrs = {k: v for k, v in base.items() if k not in {
         "origin", "oai-device-id", "oai-session-id", "x-openai-target-path", "x-openai-target-route",
     }}
+    hdrs["accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     hdrs["referer"] = referer
+    ref_host = (urlparse(str(referer or "")).hostname or "").lower()
+    hdrs["sec-fetch-dest"] = "document"
+    hdrs["sec-fetch-mode"] = "navigate"
+    hdrs["sec-fetch-site"] = "same-origin" if ref_host == "auth.openai.com" else "cross-site"
+    hdrs["sec-fetch-user"] = "?1"
+    hdrs["upgrade-insecure-requests"] = "1"
+    hdrs.update(_sec_ch_ua_headers(hdrs.get("user-agent", "")))
     return hdrs
 
 
 def _hop_headers(url: str, base: dict[str, str], device_id: str) -> dict[str, str]:
     parsed = urlparse(str(url or ""))
     host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    referer = base.get("referer", CHATGPT_ORIGIN)
+    ref_host = (urlparse(str(referer or "")).hostname or "").lower()
+    ua = base.get("user-agent", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36")
     hdrs = {
         "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "accept-language": base.get("accept-language", "en-US,en;q=0.9"),
-        "user-agent": base.get("user-agent", "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"),
-        "referer": base.get("referer", CHATGPT_ORIGIN),
+        "user-agent": ua,
+        "referer": referer,
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-origin" if (ref_host and ref_host == host) else "cross-site",
+        "sec-fetch-user": "?1",
+        "upgrade-insecure-requests": "1",
     }
-    if host.endswith("chatgpt.com"):
-        hdrs["origin"] = CHATGPT_ORIGIN
-        hdrs["oai-device-id"] = device_id
-        hdrs["x-openai-target-path"] = parsed.path or "/"
-        hdrs["x-openai-target-route"] = parsed.path or "/"
+    hdrs.update(_sec_ch_ua_headers(ua))
+    if _is_chatgpt_host(host):
+        if _is_allowed_chatgpt_device_id_path(path):
+            hdrs["origin"] = CHATGPT_ORIGIN
+            hdrs["oai-device-id"] = device_id
+        if _is_allowed_chatgpt_target_path(path):
+            hdrs["x-openai-target-path"] = path
+            hdrs["x-openai-target-route"] = path
     return hdrs
+
+
+def _extract_session_cookie_state(session: Any, resp: Any = None) -> tuple[str, bool]:
+    """Return ``(reassembled_session_token, has_secure_session_cookie)`` from session jar and response."""
+    pairs: list[tuple[str, str]] = []
+
+    def _collect_jar(container: Any) -> None:
+        if container is None:
+            return
+        raw_jar = getattr(container, "jar", None)
+        if raw_jar is not None:
+            for cookie in raw_jar:
+                cname = str(getattr(cookie, "name", "") or "").strip()
+                cval = str(getattr(cookie, "value", "") or "").strip()
+                if cname and cval:
+                    pairs.append((cname, cval))
+            return
+        if hasattr(container, "items"):
+            try:
+                for cname, cval in container.items():
+                    if str(cname or "").strip() and str(cval or "").strip():
+                        pairs.append((str(cname).strip(), str(cval).strip()))
+                return
+            except Exception:
+                pass
+        try:
+            for cookie in container:
+                cname = str(getattr(cookie, "name", "") or "").strip()
+                cval = str(getattr(cookie, "value", "") or "").strip()
+                if cname and cval:
+                    pairs.append((cname, cval))
+        except Exception:
+            pass
+
+    _collect_jar(getattr(session, "cookies", None))
+    if resp is not None:
+        _collect_jar(getattr(resp, "cookies", None))
+        headers = getattr(resp, "headers", None)
+        raw_set_cookies: list[str] = []
+        if headers is not None:
+            if hasattr(headers, "get_list"):
+                try:
+                    raw_set_cookies.extend(str(x) for x in (headers.get_list("set-cookie") or []) if x)
+                except Exception:
+                    pass
+            if not raw_set_cookies and hasattr(headers, "multi_items"):
+                try:
+                    for k, v in headers.multi_items():
+                        if str(k).lower() == "set-cookie" and v:
+                            raw_set_cookies.append(str(v))
+                except Exception:
+                    pass
+            if not raw_set_cookies and hasattr(headers, "items"):
+                try:
+                    for k, v in headers.items():
+                        if str(k).lower() == "set-cookie" and v:
+                            if isinstance(v, (list, tuple)):
+                                raw_set_cookies.extend(str(item) for item in v if item)
+                            else:
+                                raw_set_cookies.append(str(v))
+                except Exception:
+                    pass
+        for raw_cookie in raw_set_cookies:
+            first_part = raw_cookie.split(";", 1)[0].strip()
+            if "=" in first_part:
+                cname, cval = first_part.split("=", 1)
+                cname = cname.strip()
+                cval = cval.strip().strip('"')
+                if cname and cval:
+                    pairs.append((cname, cval))
+
+    secure_base = SESSION_COOKIE_NAMES[0]
+    has_secure = any(
+        (name == secure_base or (name.startswith(f"{secure_base}.") and name[len(secure_base) + 1:].isdigit()))
+        and bool(val)
+        for name, val in pairs
+    )
+    return _reassemble_chunked_session_cookies(pairs), has_secure
+
+
+def _poll_session_ready(
+    session: Any,
+    *,
+    base_headers: dict[str, str],
+    device_id: str,
+    proxies: dict[str, str] | None,
+    max_rounds: int = _SESSION_POLL_ROUNDS,
+    delay_sec: float = _SESSION_POLL_DELAY_SEC,
+) -> tuple[dict[str, Any], str, str, int]:
+    """Poll /api/auth/session in bounded rounds until __Secure-next-auth.session-token and accessToken exist."""
+    rounds = max(1, int(max_rounds or 1))
+    last_status = 0
+    last_data: dict[str, Any] = {}
+    last_access = ""
+    last_session_token = ""
+    has_cookie_jar = getattr(session, "cookies", None) is not None
+
+    for attempt in range(rounds):
+        sess = session.get(
+            f"{CHATGPT_ORIGIN}/api/auth/session",
+            headers=_chatgpt_api_headers(base_headers, "/api/auth/session", device_id=device_id),
+            proxies=proxies,
+            timeout=25,
+        )
+        last_status = int(getattr(sess, "status_code", 0) or 0)
+        data = (sess.json() or {}) if last_status == 200 else {}
+        if not isinstance(data, dict):
+            data = {}
+        last_data = data
+        access_token = str(data.get("accessToken") or "").strip()
+        cookie_token, has_secure_cookie = _extract_session_cookie_state(session, sess)
+        json_session_token = str(data.get("sessionToken") or "").strip()
+        if access_token:
+            last_access = access_token
+        if cookie_token or json_session_token:
+            last_session_token = cookie_token or json_session_token
+
+        if access_token and has_secure_cookie:
+            return data, access_token, last_session_token, last_status
+        if access_token and not has_cookie_jar and json_session_token:
+            return data, access_token, last_session_token, last_status
+        if attempt + 1 < rounds and delay_sec > 0:
+            time.sleep(delay_sec)
+
+    return last_data, last_access, last_session_token, last_status
 
 
 def _ok_send_status(status: int) -> bool:
@@ -632,22 +968,28 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
     proxies = {"http": config.proxy, "https": config.proxy} if config.proxy else None
     device_id = str(uuid.uuid4())
     session = curl_requests.Session(impersonate="chrome131")
+    accept_language, browser_locale = _region_locale_defaults(config.region)
+    user_agent = session.headers.get("User-Agent") or "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"
     base_headers = {
         "accept": "application/json, text/plain, */*",
-        "accept-language": "en-US,en;q=0.9",
+        "accept-language": accept_language,
         "origin": CHATGPT_ORIGIN,
         "referer": f"{CHATGPT_ORIGIN}/auth/login",
-        "user-agent": session.headers.get("User-Agent") or "Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36",
-        "oai-device-id": device_id,
+        "user-agent": user_agent,
+        **_sec_ch_ua_headers(user_agent),
     }
 
     try:
         _seed_cookies(session, config, device_id)
         emit("warmup", "ok", f"email={email.split('@')[0]}***")
-        session.get(f"{CHATGPT_ORIGIN}/auth/login", headers=dict(base_headers), proxies=proxies, timeout=20)
+        session.get(
+            f"{CHATGPT_ORIGIN}/auth/login",
+            headers=_chatgpt_navigation_headers(base_headers),
+            proxies=proxies, timeout=20,
+        )
         csrf_resp = session.get(
             f"{CHATGPT_ORIGIN}/api/auth/csrf",
-            headers=_chatgpt_api_headers(base_headers, "/api/auth/csrf"),
+            headers=_chatgpt_api_headers(base_headers, "/api/auth/csrf", device_id=device_id),
             proxies=proxies, timeout=20,
         )
         csrf = str((csrf_resp.json() or {}).get("csrfToken") or "").strip()
@@ -656,7 +998,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
 
         signin = session.post(
             f"{CHATGPT_ORIGIN}/api/auth/signin/openai",
-            headers=_chatgpt_api_headers(base_headers, "/api/auth/signin/openai"),
+            headers=_chatgpt_api_headers(base_headers, "/api/auth/signin/openai", device_id=device_id),
             json={"csrfToken": csrf, "callbackUrl": CALLBACK_URL, "json": True},
             proxies=proxies, timeout=25, allow_redirects=False,
         )
@@ -671,20 +1013,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         if not auth_url:
             raise RuntimeError(f"signin did not return authorize URL: HTTP {signin.status_code}")
 
-        verifier, challenge = _pkce()
-        parsed = urlparse(auth_url)
-        query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-        query.update({
-            "client_id": CLIENT_ID,
-            "redirect_uri": CALLBACK_URL,
-            "response_type": "code",
-            "scope": SCOPE,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "login_hint": email,
-            "screen_hint": "signup",
-        })
-        authorize_url = urlunparse(parsed._replace(query=urlencode(query)))
+        authorize_url, local_pkce_verifier = _build_authorize_url(auth_url, email=email, is_nextauth=True)
         authorize_headers = _auth_navigation_headers(base_headers, f"{CHATGPT_ORIGIN}/")
         auth_resp = session.get(authorize_url, headers=authorize_headers, proxies=proxies, timeout=30, allow_redirects=True)
         final_url = str(getattr(auth_resp, "url", None) or authorize_url)
@@ -704,7 +1033,9 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
         def _proof(flow: str, page_url: str, include_so: bool = False) -> dict[str, Any]:
             ctx = _sentinel_context(
                 session, device_id, flow, config.proxy,
-                user_agent=base_headers["user-agent"], accept_language=base_headers["accept-language"],
+                user_agent=base_headers["user-agent"],
+                language=browser_locale,
+                accept_language=base_headers["accept-language"],
                 page_url=page_url, include_so_token=include_so,
             )
             _update_oai_sc_cookie(session, ctx.get("oai_sc", ""))
@@ -790,23 +1121,25 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
                 current = urljoin(current, loc)
                 continue
             break
-        sess = session.get(
-            f"{CHATGPT_ORIGIN}/api/auth/session",
-            headers=_chatgpt_api_headers(base_headers, "/api/auth/session"),
-            proxies=proxies, timeout=25,
+        _, access_token, session_token, sess_status = _poll_session_ready(
+            session,
+            base_headers=base_headers,
+            device_id=device_id,
+            proxies=proxies,
         )
-        data = sess.json() if sess.status_code == 200 else {}
-        access_token = str((data or {}).get("accessToken") or "").strip()
         if not access_token:
-            raise RuntimeError(f"session missing accessToken: HTTP {sess.status_code}")
+            raise RuntimeError(f"session missing accessToken: HTTP {sess_status}")
         emit("account created", "ok", f"email={email}; token_len={len(access_token)}")
-        return {
+        out_payload: dict[str, Any] = {
             "success": True,
             "email": email,
             "password": password_used,
             "access_token": access_token,
-            "session_token": str((data or {}).get("sessionToken") or ""),
+            "session_token": session_token,
             "proxy": config.proxy,
         }
+        if local_pkce_verifier:
+            out_payload["pkce_verifier"] = local_pkce_verifier
+        return out_payload
     finally:
         session.close()
