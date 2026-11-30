@@ -127,7 +127,13 @@ async function handleMessage(msg) {
     redirect,
   };
 
-  if (msg.body !== undefined && msg.body !== null && method !== "GET" && method !== "HEAD") {
+  if (
+    msg.body !== undefined &&
+    msg.body !== null &&
+    msg.body !== "" &&
+    method !== "GET" &&
+    method !== "HEAD"
+  ) {
     fetchInit.body =
       typeof msg.body === "string" ? msg.body : JSON.stringify(msg.body);
   }

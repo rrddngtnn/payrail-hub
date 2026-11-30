@@ -260,3 +260,15 @@ def test_request_timeout_returns_structured_timeout_error(monkeypatch):
         res = fwd.request("https://example.test/slow", timeout=0.05)
 
     assert res == {"id": 1, "error": "timeout"}
+
+
+def test_forwarder_scripts_guard_empty_string_body():
+    repo_root = Path(__file__).resolve().parent.parent
+    for script_name in node_forwarder.DEFAULT_FORWARDER_SCRIPT_NAMES:
+        script_path = repo_root / script_name
+        assert script_path.is_file()
+        source = script_path.read_text(encoding="utf-8")
+        assert 'msg.body !== ""' in source
+        guard_idx = source.index('msg.body !== ""')
+        assign_idx = source.index("fetchInit.body =")
+        assert guard_idx < assign_idx
