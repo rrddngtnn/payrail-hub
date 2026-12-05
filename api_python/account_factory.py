@@ -716,7 +716,7 @@ def wait_for_otp(
             )
         except Exception as exc:
             if step:
-                step("otp poll", "warn", str(exc)[:120])
+                step("otp poll", "warn", f"mailbox fetch failed: {type(exc).__name__}")
             code = ""
         if code:
             if step:
@@ -1905,7 +1905,6 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             auth_base["origin"] = AUTH_ORIGIN
 
             password_used = ""
-            otp_issued_at = time.time()
             otp_send_context: dict[str, Any] = {
                 "flow": "authorize_continue",
                 "page_url": f"{AUTH_ORIGIN}/email-verification",
@@ -1985,7 +1984,8 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
                 ctx = _proof("authorize_continue", otp_page_url, True)
                 call_headers = _auth_call_headers(auth_base, navigation_id)
                 call_headers.update(ctx["headers"])
-                issued_at = time.time()
+                # IMAP message dates are only precise to the second.
+                issued_at = int(time.time())
                 otp_send = auth_session.get(
                     f"{AUTH_ORIGIN}/api/accounts/email-otp/send",
                     headers=call_headers, proxies=proxies, timeout=20,
@@ -2010,7 +2010,8 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
                 for k in list(call_headers):
                     if k.lower() in ("content-type", "openai-sentinel-so-token"):
                         call_headers.pop(k, None)
-                otp_issued_at = time.time()
+                # Include messages dated within the same second as the send.
+                otp_issued_at = int(time.time())
                 otp_send = auth_session.post(
                     f"{AUTH_ORIGIN}/api/accounts/passwordless/send-otp",
                     headers=call_headers, data=b"", proxies=proxies, timeout=25,

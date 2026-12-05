@@ -663,6 +663,7 @@ def test_register_account_provisions_email_from_registered_adapter(monkeypatch):
         + ".sig"
     )
     wait_calls: list[dict] = []
+    sent_at = 1796000000
 
     class FakeResp:
         def __init__(self, status_code=200, *, json_data=None, text="", headers=None, url=""):
@@ -713,12 +714,14 @@ def test_register_account_provisions_email_from_registered_adapter(monkeypatch):
             return MailboxHandle(provider="prov_test", email="provisioned@demo.tm", token="tok_prov")
 
         def fetch_messages(self, handle, *, since_ts=0.0, options=None, timeout=15.0):
-            return [NormalizedMessage(id="m1", text="Your code is 654987", received_at=since_ts + 1)]
+            # The mailbox truncates the send timestamp to the same whole second.
+            return [NormalizedMessage(id="m1", text="Your code is 654987", received_at=sent_at)]
 
     import curl_cffi.requests as curl_requests
 
     monkeypatch.setattr(curl_requests, "Session", FakeSession)
     monkeypatch.setattr(account_factory, "get_adapter", lambda name: ProvisionAdapter() if name == "prov_test" else None)
+    monkeypatch.setattr(account_factory.time, "time", lambda: sent_at + 0.25)
     monkeypatch.setattr(account_factory, "_sentinel_context", lambda *a, **kw: {
         "token": "", "so_token": "", "oai_sc": "", "headers": {},
         "flow": kw.get("flow", ""), "page_url": kw.get("page_url", ""),
@@ -727,6 +730,7 @@ def test_register_account_provisions_email_from_registered_adapter(monkeypatch):
     orig_wait = account_factory.wait_for_otp
 
     def spy_wait(mail_cfg, email, *, since_ts, step=None, handle=None):
+        assert since_ts == sent_at
         wait_calls.append({"email": email, "handle": handle})
         return orig_wait(mail_cfg, email, since_ts=since_ts, step=step, handle=handle)
 
