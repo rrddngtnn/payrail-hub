@@ -93,8 +93,10 @@ _REGION_LOCALES = {
     "JP": ("ja-JP,ja;q=0.9,en;q=0.8", "ja-JP"),
     "KR": ("ko-KR,ko;q=0.9,en;q=0.8", "ko-KR"),
 }
-_SESSION_POLL_ROUNDS = 5
-_SESSION_POLL_DELAY_SEC = 0.4
+_SESSION_POLL_ROUNDS = 15
+_SESSION_POLL_DELAY_SEC = 2.0
+_AUTH_CONTINUE_MAX_HOPS = 10
+_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _FIRST_NAMES = ("Aarav", "Dewi", "Lars", "Maya", "Rizky", "Sanne", "Arjun", "Linh", "Noah", "Priya")
 _LAST_NAMES = ("Sharma", "Santoso", "Jansen", "Nguyen", "Patel", "Wijaya", "Visser", "Kumar", "Hartono", "Silva")
 
@@ -1227,7 +1229,7 @@ def _detect_auth_lane(url: str, page_type: str = "") -> str:
 def _extract_continue_url(resp: Any, *, base_origin: str = AUTH_ORIGIN) -> str:
     status = int(getattr(resp, "status_code", 0) or 0)
     headers = getattr(resp, "headers", None) or {}
-    if status in (301, 302, 303, 307, 308):
+    if status in _REDIRECT_STATUSES:
         loc = str(headers.get("Location") or headers.get("location") or "").strip()
         if loc:
             return urljoin(base_origin, loc)
@@ -1491,7 +1493,7 @@ class _AuthForwardingSession:
             resp_headers = raw.get("headers") if isinstance(raw.get("headers"), Mapping) else {}
             resp_body = str(raw.get("body") or "")
 
-            if allow_redirects and status in (301, 302, 303, 307, 308):
+            if allow_redirects and status in _REDIRECT_STATUSES:
                 loc = _header_get_ci(resp_headers, "location").strip()
                 if loc:
                     next_url = urljoin(current_url, loc)
@@ -1590,6 +1592,7 @@ def _create_auth_forwarder(proxy: str = "") -> NodeForwarder:
     proxy_url = str(proxy or "").strip()
     if proxy_url:
         env = {
+            "NODE_USE_ENV_PROXY": "1",
             "HTTP_PROXY": proxy_url,
             "HTTPS_PROXY": proxy_url,
             "ALL_PROXY": proxy_url,
@@ -1637,6 +1640,55 @@ def _follow_auth_continue(
         if match:
             new_nav = str(match.group(1)).strip()
     return resolved_url, new_nav
+
+
+def _follow_account_continue(
+    session: Any,
+    target: str,
+    *,
+    base_headers: dict[str, str],
+    referer: str,
+    device_id: str,
+    proxies: dict[str, str] | None,
+    emit: Callable[[str, str, str], None],
+) -> tuple[bool, str]:
+    """Navigate once through the profile or OAuth callback, keeping each hop on its own transport."""
+    callback_seen = False
+    hop_base = {**base_headers, "referer": referer}
+    for hop in range(_AUTH_CONTINUE_MAX_HOPS):
+        parsed = urlparse(target)
+        if parsed.scheme != "https" or parsed.netloc not in ("auth.openai.com", "chatgpt.com"):
+            raise RuntimeError("account continuation left the allowed origins")
+
+        if parsed._replace(query="", fragment="").geturl() == CALLBACK_URL:
+            if callback_seen:
+                raise RuntimeError("OAuth callback repeated in account continuation")
+            callback_seen = True
+        resp = session.get(
+            target,
+            headers=_hop_headers(target, hop_base, device_id),
+            proxies=proxies, timeout=25, allow_redirects=False,
+        )
+        location = _header_get_ci(resp.headers, "location").strip()
+        emit(
+            "account continue", "ok" if resp.status_code < 400 else "warn",
+            f"hop={hop + 1}; HTTP {resp.status_code}; url={_sanitize_url_for_diag(target)}; "
+            f"location={_sanitize_url_for_diag(location)}",
+        )
+        if callback_seen and parsed.path in ("/api/auth/error", "/auth/error"):
+            raise RuntimeError("OAuth callback did not establish a session")
+        if resp.status_code in _REDIRECT_STATUSES and location:
+            hop_base["referer"] = _sanitize_url_for_diag(target)
+            target = urljoin(target, location)
+            continue
+
+        if callback_seen:
+            return True, ""
+        if parsed.hostname == "auth.openai.com" and _detect_auth_lane(target) == "about_you" and resp.status_code == 200:
+            match = _NAV_ID_RE.search(resp.text)
+            return False, match.group(1) if match else ""
+        raise RuntimeError(f"unexpected account continuation: {_sanitize_url_for_diag(target)} (HTTP {resp.status_code})")
+    raise RuntimeError("account continuation exceeded the redirect limit")
 
 
 def _render_resend_body(
@@ -2023,47 +2075,44 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             )
             if validate.status_code not in (200, 302):
                 raise RuntimeError(f"email-otp/validate failed: HTTP {validate.status_code} {validate.text[:180]}")
-            emit("otp validated", "ok", f"code={code[:2]}****")
+            emit("otp validated", "ok", "")
 
             val_continue = _extract_continue_url(validate)
+            callback_seen = False
             if val_continue:
-                _, navigation_id = _follow_auth_continue(
-                    auth_session, val_continue, base_headers=base_headers,
-                    referer=otp_page_url, proxies=proxies,
-                    navigation_id=navigation_id, override_nav_id=config.document_navigation_id,
+                callback_seen, profile_navigation_id = _follow_account_continue(
+                    auth_session, val_continue, base_headers=base_headers, referer=otp_page_url,
+                    device_id=device_id, proxies=proxies, emit=emit,
                 )
+                if profile_navigation_id and not str(config.document_navigation_id or "").strip():
+                    navigation_id = profile_navigation_id
 
-            name = str(config.name or "").strip() or _random_profile()[0]
-            about_page_url = f"{AUTH_ORIGIN}/about-you"
-            auth_base["referer"] = about_page_url
-            ctx = _proof("oauth_create_account", about_page_url, True)
-            call_headers = _auth_call_headers(auth_base, navigation_id)
-            call_headers.update(ctx["headers"])
-            created = auth_session.post(
-                f"{AUTH_ORIGIN}/api/accounts/create_account",
-                headers=call_headers,
-                json={"name": name, "birthdate": str(config.birthdate or "1994-05-20")},
-                proxies=proxies, timeout=30,
-            )
-            if created.status_code != 200:
-                raise RuntimeError(f"create_account failed: HTTP {created.status_code} {created.text[:180]}")
-            continue_url = str((created.json() or {}).get("continue_url") or "").strip()
-            if not continue_url or "code=" not in continue_url:
-                raise RuntimeError("create_account returned no continue_url")
-
-            current = continue_url
-            for _ in range(6):
-                resp = auth_session.get(
-                    current, headers=_hop_headers(current, base_headers, device_id),
-                    proxies=proxies, timeout=25, allow_redirects=False,
+            account_created = not callback_seen
+            if account_created:
+                name = str(config.name or "").strip() or _random_profile()[0]
+                about_page_url = f"{AUTH_ORIGIN}/about-you"
+                auth_base["referer"] = about_page_url
+                ctx = _proof("oauth_create_account", about_page_url, True)
+                call_headers = _auth_call_headers(auth_base, navigation_id)
+                call_headers.update(ctx["headers"])
+                created = auth_session.post(
+                    f"{AUTH_ORIGIN}/api/accounts/create_account",
+                    headers=call_headers,
+                    json={"name": name, "birthdate": str(config.birthdate or "1994-05-20")},
+                    proxies=proxies, timeout=30, allow_redirects=False,
                 )
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    loc = str(resp.headers.get("Location") or resp.headers.get("location") or "")
-                    if not loc:
-                        break
-                    current = urljoin(current, loc)
-                    continue
-                break
+                if created.status_code not in (200, *_REDIRECT_STATUSES):
+                    raise RuntimeError(f"create_account failed: HTTP {created.status_code}")
+                continue_url = _extract_continue_url(created)
+                if not continue_url:
+                    raise RuntimeError("create_account returned no continue_url")
+                callback_seen, _ = _follow_account_continue(
+                    auth_session, continue_url, base_headers=base_headers, referer=about_page_url,
+                    device_id=device_id, proxies=proxies, emit=emit,
+                )
+                if not callback_seen:
+                    raise RuntimeError("create_account continuation did not reach OAuth callback")
+
             _, access_token, session_token, sess_status = _poll_session_ready(
                 session,
                 base_headers=base_headers,
@@ -2072,7 +2121,10 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
             )
             if not access_token:
                 raise RuntimeError(f"session missing accessToken: HTTP {sess_status}")
-            emit("account created", "ok", f"email={email}; token_len={len(access_token)}")
+            emit(
+                "account created" if account_created else "session ready (existing account)",
+                "ok", f"token_len={len(access_token)}; session_token_len={len(session_token)}",
+            )
             out_payload: dict[str, Any] = {
                 "success": True,
                 "email": email,

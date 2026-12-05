@@ -9,6 +9,8 @@ import time
 from typing import Any
 from urllib.parse import urlparse
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from api_python import account_factory  # noqa: E402
@@ -178,7 +180,8 @@ def test_disabled_default_uses_curl_session_and_emits_sanitized_diag(monkeypatch
     assert "frag" not in detail
 
 
-def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_on_session(monkeypatch):
+@pytest.mark.parametrize("continuation", ("signup", "login_direct", "login_redirect"))
+def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_on_session(monkeypatch, continuation):
     monkeypatch.setenv("PAYRAIL_NODE_FORWARD_AUTH", "1")
     monkeypatch.setenv("PAYRAIL_NODE_BIN", "/custom/bin/node")
     monkeypatch.setenv("PAYRAIL_NODE_FORWARDER_SCRIPT", "/custom/scripts/forward.mjs")
@@ -187,6 +190,8 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     curl_calls: list[tuple[str, str]] = []
     created_sessions: list[Any] = []
     created_forwarders: list[Any] = []
+    callback_url = f"{account_factory.CALLBACK_URL}?code=CALLBACK_CODE&state=CALLBACK_STATE"
+    resume_url = f"{account_factory.AUTH_ORIGIN}/api/accounts/resume?request=RESUME_SECRET"
 
     class FakeForwarder:
         def __init__(self, script_path: str = "", node_bin: str = "", env: dict[str, str] | None = None) -> None:
@@ -294,13 +299,20 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
                     "jar": dict(self._jar),
                 }
             if url == "https://auth.openai.com/api/accounts/email-otp/validate":
+                next_url = {
+                    "signup": "https://auth.openai.com/about-you",
+                    "login_direct": callback_url,
+                    "login_redirect": resume_url,
+                }[continuation]
                 return {
                     "id": len(self.requests),
                     "status": 200,
                     "headers": {"content-type": "application/json"},
-                    "body": json.dumps({"continue_url": "https://auth.openai.com/about-you"}),
+                    "body": json.dumps({"continue_url": next_url}),
                     "jar": dict(self._jar),
                 }
+            if url == resume_url:
+                return {"status": 302, "headers": {"location": callback_url}, "jar": dict(self._jar)}
             if url == "https://auth.openai.com/about-you":
                 return {
                     "id": len(self.requests),
@@ -315,9 +327,7 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
                     "id": len(self.requests),
                     "status": 200,
                     "headers": {"content-type": "application/json"},
-                    "body": json.dumps(
-                        {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=cb_fwd_1"}
-                    ),
+                    "body": json.dumps({"continue_url": resume_url}),
                     "jar": dict(self._jar),
                 }
             raise AssertionError(f"Unexpected forwarded request: {method} {url}")
@@ -341,22 +351,24 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
             if url.endswith("/api/auth/csrf"):
                 return _FakeResp(200, json_data={"csrfToken": "csrf_fwd"}, url=url)
             if "/api/auth/callback/openai" in url:
+                assert url == callback_url
+                assert allow_redirects is False
+                assert self.cookies.get_by_name("__Secure-next-auth.state") == {"chatgpt.com": "state_fwd"}
+                self.cookies.set("__Secure-next-auth.session-token.0", "sess_", domain="chatgpt.com")
+                self.cookies.set("__Secure-next-auth.session-token.1", "fwd", domain="chatgpt.com")
                 return _FakeResp(302, headers={"Location": "/"}, url=url)
             if url == f"{account_factory.CHATGPT_ORIGIN}/":
                 return _FakeResp(200, text="home", url=url)
             if url.endswith("/api/auth/session"):
-                return _FakeResp(
-                    200,
-                    json_data={"accessToken": expected_token, "sessionToken": "sess_fwd"},
-                    headers={"set-cookie": "__Secure-next-auth.session-token=sess_fwd; Path=/; Secure"},
-                    url=url,
-                )
+                assert self.cookies.get_by_name("__Secure-next-auth.session-token.1") == {"chatgpt.com": "fwd"}
+                return _FakeResp(200, json_data={"accessToken": expected_token}, url=url)
             raise AssertionError(f"Unexpected curl GET {url}")
 
         def post(self, url, headers=None, json=None, data=None, proxies=None, timeout=25, allow_redirects=True):
             assert urlparse(url).hostname != "auth.openai.com", f"Auth URL bypassed forwarder: {url}"
             curl_calls.append(("POST", url))
             if url.endswith("/api/auth/signin/openai"):
+                self.cookies.set("__Secure-next-auth.state", "state_fwd", domain="chatgpt.com")
                 return _FakeResp(
                     200,
                     json_data={"url": "https://auth.openai.com/oauth/authorize?state=st_fwd"},
@@ -408,6 +420,7 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     assert fwd.node_bin == "/custom/bin/node"
     assert fwd.script_path == "/custom/scripts/forward.mjs"
     assert fwd.env["HTTPS_PROXY"] == "http://proxy.local:8080"
+    assert fwd.env["NODE_USE_ENV_PROXY"] == "1"
     assert fwd.closed is True
     assert created_sessions[0].closed is True
 
@@ -416,8 +429,9 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     assert "https://chatgpt.com/auth/login" in curl_urls
     assert "https://chatgpt.com/api/auth/csrf" in curl_urls
     assert "https://chatgpt.com/api/auth/signin/openai" in curl_urls
-    assert any("/api/auth/callback/openai" in u for u in curl_urls)
-    assert "https://chatgpt.com/api/auth/session" in curl_urls
+    assert curl_urls.count(callback_url) == 1
+    assert curl_urls.count("https://chatgpt.com/api/auth/session") == 1
+    assert curl_urls.index(callback_url) < curl_urls.index("https://chatgpt.com/api/auth/session")
 
     # auth.openai.com calls all went through NodeForwarder
     fwd_paths = [(r["method"], urlparse(r["url"]).path) for r in fwd.requests]
@@ -429,8 +443,9 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     assert ("GET", "/email-verification") in fwd_paths
     assert ("GET", "/api/accounts/email-otp/send") in fwd_paths
     assert ("POST", "/api/accounts/email-otp/validate") in fwd_paths
-    assert ("GET", "/about-you") in fwd_paths
-    assert ("POST", "/api/accounts/create_account") in fwd_paths
+    assert fwd_paths.count(("GET", "/about-you")) == (continuation == "signup")
+    assert fwd_paths.count(("POST", "/api/accounts/create_account")) == (continuation == "signup")
+    assert fwd_paths.count(("GET", "/api/accounts/resume")) == (continuation != "login_direct")
 
     # Cookies synced: session -> forwarder (seeded + rotated oai-sc) and forwarder -> session
     synced_names = {name for name, _ in fwd.set_cookie_calls}
@@ -439,6 +454,7 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     assert "oai-sc" in synced_names
     # chatgpt.com-only NextAuth cookie must not leak into forwarder
     assert "__Host-next-auth.csrf-token" not in synced_names
+    assert "__Secure-next-auth.state" not in synced_names
 
     cont_req = next(r for r in fwd.requests if r["url"].endswith("/api/accounts/authorize/continue"))
     assert cont_req["jar_at_call"]["login_session"] == "ls_from_authorize"
@@ -450,7 +466,8 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     assert sess_jar.get_by_name("login_session").get("auth.openai.com") == "ls_from_authorize"
     assert sess_jar.get_by_name("auth_step").get("auth.openai.com") == "after_continue"
     oai_sc_domains = sess_jar.get_by_name("oai-sc")
-    assert oai_sc_domains.get("auth.openai.com") == "sc_from_forwarder"
+    if continuation == "signup":
+        assert oai_sc_domains.get("auth.openai.com") == "sc_from_forwarder"
     assert "chatgpt.com" not in oai_sc_domains
 
     # Diagnostic step contains lane and sanitized final_url only (no tokens/codes/cookies)
@@ -465,3 +482,6 @@ def test_enabled_mode_routes_auth_via_forwarder_syncs_cookies_and_keeps_chatgpt_
     assert "CODE_SECRET" not in detail
     assert "ls_from_authorize" not in detail
     assert "778899" not in detail
+    continuation_details = " ".join(detail for name, _, detail in steps if name == "account continue")
+    assert "/api/auth/callback/openai" in continuation_details
+    assert all(secret not in continuation_details for secret in ("CALLBACK_CODE", "CALLBACK_STATE", "RESUME_SECRET"))

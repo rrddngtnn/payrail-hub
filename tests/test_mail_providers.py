@@ -286,8 +286,10 @@ def test_outlook_graph_token_exchange_and_graph_messages():
     assert "<b>902104</b>" in msgs[0].html
 
 
-def test_outlook_graph_falls_back_to_imap_xoauth2_when_graph_fails():
+@pytest.mark.parametrize("graph_exchange_ok", (True, False))
+def test_outlook_graph_falls_back_to_imap_xoauth2_and_reads_junk(graph_exchange_ok):
     auth_payloads: list[bytes] = []
+    selected_mailboxes: list[str] = []
     raw_email = (
         b"From: OpenAI <noreply@openai.com>\r\n"
         b"To: fallback@hotmail.com\r\n"
@@ -302,6 +304,8 @@ def test_outlook_graph_falls_back_to_imap_xoauth2_when_graph_fails():
         if method == "POST" and url.endswith("/token"):
             if "IMAP.AccessAsUser.All" in (data or {}).get("scope", ""):
                 return _json_resp(200, {"access_token": "imap_xoauth_token_2"})
+            if not graph_exchange_ok:
+                return _json_resp(400, {"error": "invalid_grant"})
             return _json_resp(200, {"access_token": "graph_denied_token_1"})
         if method == "GET" and url.endswith("/me/messages"):
             return _json_resp(403, {"error": {"code": "ErrorAccessDenied"}})
@@ -319,10 +323,14 @@ def test_outlook_graph_falls_back_to_imap_xoauth2_when_graph_fails():
             return ("OK", [b"Authenticated"])
 
         def select(self, mailbox):
-            assert mailbox == "INBOX"
+            selected_mailboxes.append(mailbox)
+            if mailbox == "INBOX":
+                return ("NO", [b"Folder unavailable"])
+            assert mailbox == "Junk"
             return ("OK", [b"1"])
 
         def uid(self, cmd, *args):
+            assert selected_mailboxes[-1] == "Junk"
             if cmd == "SEARCH":
                 return ("OK", [b"101"])
             if cmd == "FETCH":
@@ -347,6 +355,8 @@ def test_outlook_graph_falls_back_to_imap_xoauth2_when_graph_fails():
     assert len(msgs) == 1
     assert msgs[0].id == "imap-fb-1@openai.com"
     assert "615243" in msgs[0].text
+    assert msgs[0].raw["imap_mailbox"] == "Junk"
+    assert selected_mailboxes == ["INBOX", "Junk"]
     assert auth_payloads == [b"user=fallback@hotmail.com\x01auth=Bearer imap_xoauth_token_2\x01\x01"]
 
 

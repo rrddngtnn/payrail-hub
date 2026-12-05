@@ -218,15 +218,32 @@ class OutlookGraphAdapter:
         if not access_token and refresh_token and client_id:
             timeout = float(opts.get("timeout") or 15.0)
             proxy = str(opts.get("proxy") or "").strip()
-            exchanged = self.exchange_refresh_token(
-                client_id=client_id,
-                refresh_token=refresh_token,
-                scope=graph_scope,
-                token_url=token_url,
-                client_secret=client_secret,
-                timeout=timeout,
-                proxy=proxy,
-            )
+            try:
+                exchanged = self.exchange_refresh_token(
+                    client_id=client_id,
+                    refresh_token=refresh_token,
+                    scope=graph_scope,
+                    token_url=token_url,
+                    client_secret=client_secret,
+                    timeout=timeout,
+                    proxy=proxy,
+                )
+            except RuntimeError:
+                # Stock Thunderbird-issued refresh tokens are IMAP-scoped
+                # only; a Graph-scope exchange fails with invalid_grant.
+                # Retry once with the IMAP scope before giving up.
+                if not metadata["imap_fallback"] or graph_scope == DEFAULT_IMAP_SCOPE:
+                    raise
+                exchanged = self.exchange_refresh_token(
+                    client_id=client_id,
+                    refresh_token=refresh_token,
+                    scope=DEFAULT_IMAP_SCOPE,
+                    token_url=token_url,
+                    client_secret=client_secret,
+                    timeout=timeout,
+                    proxy=proxy,
+                )
+                metadata["scope"] = DEFAULT_IMAP_SCOPE
             access_token = str(exchanged.get("access_token") or "").strip()
             if exchanged.get("refresh_token"):
                 metadata["refresh_token"] = str(exchanged["refresh_token"]).strip()
@@ -332,63 +349,102 @@ class OutlookGraphAdapter:
         conn = self._open_imap(imap_host, imap_port, timeout)
         try:
             conn.authenticate("XOAUTH2", lambda _challenge: _xoauth2_bytes(handle.email, access_token))
-            conn.select(imap_mailbox or "INBOX")
-
+            # OTP/sender mail to fresh Outlook accounts frequently lands in
+            # Junk instead of INBOX, so always scan both folders.
+            boxes = dict.fromkeys((imap_mailbox or "INBOX", "INBOX", "Junk"))
             criteria = (
                 f'(SINCE "{time.strftime("%d-%b-%Y", time.localtime(since_ts - 60))}")'
                 if since_ts
                 else "ALL"
             )
-            use_uid = False
-            typ, data = "", []
-            if hasattr(conn, "uid"):
-                for search_criteria in (criteria, "ALL"):
-                    try:
-                        typ, data = conn.uid("SEARCH", None, search_criteria)
-                        if typ == "OK" and data and data[0]:
-                            use_uid = True
-                            break
-                    except Exception:
-                        typ, data = "", []
-            if not use_uid:
-                typ, data = conn.search(None, criteria)
-                if typ != "OK" or not data or not data[0]:
-                    typ, data = conn.search(None, "ALL")
-                if typ != "OK" or not data or not data[0]:
-                    return []
-
-            raw_ids = (data[0] or b"").split()[-max(1, int(limit or 10)) :]
             messages: list[NormalizedMessage] = []
-            for mid in reversed(raw_ids):
-                mid_str = mid.decode("ascii", errors="ignore").strip() if isinstance(mid, bytes) else str(mid).strip()
-                if use_uid:
-                    st, msg_data = conn.uid("FETCH", mid, "(BODY.PEEK[])")
-                else:
-                    st, msg_data = conn.fetch(mid, "(RFC822)")
-                if st != "OK" or not msg_data:
+            seen_ids: set[str] = set()
+            for box in boxes:
+                try:
+                    status, _ = conn.select(box)
+                except imaplib.IMAP4.error:
                     continue
-                raw_bytes = None
-                for part in msg_data:
-                    if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
-                        raw_bytes = bytes(part[1])
-                        break
-                if not raw_bytes:
+                if status != "OK":
                     continue
-                parsed = parse_rfc822_message(
-                    raw_bytes,
-                    fallback_id=mid_str,
-                    fallback_recipient=handle.email,
-                    raw_meta={"imap_uid": mid_str, "transport": "imap_xoauth2"},
+                fetched = self._fetch_selected_mailbox(
+                    conn,
+                    handle=handle,
+                    criteria=criteria,
+                    since_ts=since_ts,
+                    limit=limit,
+                    box=box,
                 )
-                if since_ts and parsed.received_at is not None and parsed.received_at < float(since_ts):
-                    continue
-                messages.append(parsed)
-            return messages
+                for parsed in fetched:
+                    if parsed.id in seen_ids:
+                        continue
+                    seen_ids.add(parsed.id)
+                    messages.append(parsed)
+            messages.sort(
+                key=lambda m: m.received_at if m.received_at is not None else 0.0,
+                reverse=True,
+            )
+            return messages[: max(1, int(limit or 10))]
         finally:
             try:
                 conn.logout()
             except Exception:
                 pass
+
+    def _fetch_selected_mailbox(
+        self,
+        conn: Any,
+        *,
+        handle: MailboxHandle,
+        criteria: str,
+        since_ts: float,
+        limit: int,
+        box: str,
+    ) -> list[NormalizedMessage]:
+        use_uid = False
+        typ, data = "", []
+        if hasattr(conn, "uid"):
+            for search_criteria in (criteria, "ALL"):
+                try:
+                    typ, data = conn.uid("SEARCH", None, search_criteria)
+                    if typ == "OK" and data and data[0]:
+                        use_uid = True
+                        break
+                except Exception:
+                    typ, data = "", []
+        if not use_uid:
+            typ, data = conn.search(None, criteria)
+            if typ != "OK" or not data or not data[0]:
+                typ, data = conn.search(None, "ALL")
+            if typ != "OK" or not data or not data[0]:
+                return []
+
+        raw_ids = (data[0] or b"").split()[-max(1, int(limit or 10)) :]
+        messages: list[NormalizedMessage] = []
+        for mid in reversed(raw_ids):
+            mid_str = mid.decode("ascii", errors="ignore").strip() if isinstance(mid, bytes) else str(mid).strip()
+            if use_uid:
+                st, msg_data = conn.uid("FETCH", mid, "(BODY.PEEK[])")
+            else:
+                st, msg_data = conn.fetch(mid, "(RFC822)")
+            if st != "OK" or not msg_data:
+                continue
+            raw_bytes = None
+            for part in msg_data:
+                if isinstance(part, tuple) and len(part) >= 2 and isinstance(part[1], (bytes, bytearray)):
+                    raw_bytes = bytes(part[1])
+                    break
+            if not raw_bytes:
+                continue
+            parsed = parse_rfc822_message(
+                raw_bytes,
+                fallback_id=f"{box}:{mid_str}",
+                fallback_recipient=handle.email,
+                raw_meta={"imap_uid": mid_str, "transport": "imap_xoauth2", "imap_mailbox": box},
+            )
+            if since_ts and parsed.received_at is not None and parsed.received_at < float(since_ts):
+                continue
+            messages.append(parsed)
+        return messages
 
     def fetch_messages(
         self,
