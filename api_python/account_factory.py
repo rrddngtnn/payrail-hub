@@ -2103,7 +2103,7 @@ def register_account(config: RegistrationConfig, *, step: Callable | None = None
                     proxies=proxies, timeout=30, allow_redirects=False,
                 )
                 if created.status_code not in (200, *_REDIRECT_STATUSES):
-                    raise RuntimeError(f"create_account failed: HTTP {created.status_code}")
+                    raise RuntimeError(f"create_account failed: HTTP {created.status_code} {str(created.text)[:220]}")
                 continue_url = _extract_continue_url(created)
                 if not continue_url:
                     raise RuntimeError("create_account returned no continue_url")
