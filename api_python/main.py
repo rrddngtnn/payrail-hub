@@ -94,6 +94,7 @@ class ExtractBody(BaseModel):
     stripe_version: str | None = Field(default=None, max_length=256)
     stripe_proxy: str | None = Field(default=None, max_length=512)
     direct_stripe: bool | None = None
+    allow_direct: bool | None = None
     promo_code: str | None = Field(default=None, max_length=256)
     workspace_name: str | None = Field(default=None, max_length=256)
     seat_quantity: int | None = Field(default=None, ge=1, le=1000)

@@ -694,8 +694,8 @@ def extract_upi_link(
     opts = proxy_routing._normalize_options(options)
     spec = (spec or UPI_SPEC).with_overrides(opts)
     proxy_url = str(proxy or opts.get('proxy') or proxy_routing.resolve_rail_proxy(spec.rail_id, spec=spec) or '').strip()
-    if not proxy_url:
-        raise RuntimeError(f'proxy is required for {spec.rail_id} extraction')
+    if not proxy_url and not proxy_routing.direct_egress_allowed(opts):
+        raise RuntimeError(f'proxy is required for {spec.rail_id} extraction (or pass allow_direct when local egress country matches billing country)')
     raw_session = str(access_token or '').strip()
     orig_token = session_auth.normalize_access_token(raw_session)
     token = resolve_upi_access_token(raw_session, proxy_url, region=spec.country, spec=spec)
@@ -997,8 +997,8 @@ def start_rail_extract(
     effective_spec = base_spec.with_overrides(opts)
     raw_session = str(access_token or '').strip()
     resolved_proxy = str(proxy or opts.get('proxy') or proxy_routing.resolve_rail_proxy(effective_spec.rail_id, spec=effective_spec) or '').strip()
-    if not resolved_proxy:
-        return {'success': False, 'error': f'proxy is required for {effective_spec.rail_id} extraction ({effective_spec.proxy_env_var or "PAYRAIL_PROXY"})'}
+    if not resolved_proxy and not proxy_routing.direct_egress_allowed(opts):
+        return {'success': False, 'error': f'proxy is required for {effective_spec.rail_id} extraction ({effective_spec.proxy_env_var or "PAYRAIL_PROXY"}); or pass allow_direct when local egress country matches billing country'}
     token = resolve_upi_access_token(raw_session, resolved_proxy, region=effective_spec.country, spec=effective_spec)
     if not token:
         return {'success': False, 'error': 'Please paste a valid accessToken or session JSON'}

@@ -51,6 +51,7 @@ def main() -> int:
     parser.add_argument('--stripe-version', default='', help='Stripe API version + beta flags override')
     parser.add_argument('--stripe-proxy', default='', help='Separate egress route for api.stripe.com (direct/off/none = no proxy)')
     parser.add_argument('--direct-stripe', action='store_true', help='Route api.stripe.com without a proxy')
+    parser.add_argument('--allow-direct', action='store_true', help='Allow extraction without any proxy (only when local egress country matches billing country)')
     parser.add_argument('--stripe-runtime-version', default='', help='Stripe.js runtime version hash override')
     parser.add_argument('--attestation', default='', help='webDeploymentAttestation header override')
     parser.add_argument('--billing-json', default='', help='JSON string or path to JSON file with billing overrides {name,line1,city,state,postal,country,phone}')
@@ -84,6 +85,8 @@ def main() -> int:
             options[key] = val
     if args.direct_stripe:
         options['direct_stripe'] = True
+    if args.allow_direct:
+        options['allow_direct'] = True
     for key, val in (
         ('promo_code', args.promo_code),
         ('workspace_name', args.workspace_name),

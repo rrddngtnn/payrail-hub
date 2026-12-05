@@ -119,6 +119,7 @@ def _normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
         ('setupRetry', 'setup_retry'),
         ('stripeProxy', 'stripe_proxy'),
         ('directStripe', 'direct_stripe'),
+        ('allowDirect', 'allow_direct'),
     )
     for src, dst in alias_pairs:
         if src in opts and opts[src] is not None:
@@ -126,6 +127,23 @@ def _normalize_options(options: dict[str, Any] | None) -> dict[str, Any]:
             if existing is None or (isinstance(existing, str) and not existing.strip()):
                 opts[dst] = opts[src]
     return opts
+
+
+def direct_egress_allowed(options: dict[str, Any] | None = None) -> bool:
+    """True when the operator explicitly opts into direct (no-proxy) egress.
+
+    Only safe when the local egress country matches the billing country
+    (e.g. account-targeted promo campaigns billed locally). Opt in via
+    options['allow_direct'] / allowDirect, or env PAYRAIL_ALLOW_DIRECT=1.
+    """
+    opts = _normalize_options(options)
+    val = opts.get('allow_direct')
+    if val is not None and not _is_disabled_option(val):
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() in ('1', 'true', 'yes', 'on')
+    env = str(os.environ.get('PAYRAIL_ALLOW_DIRECT') or '').strip().lower()
+    return env in ('1', 'true', 'yes', 'on')
 
 
 def _project_root() -> str:
