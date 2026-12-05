@@ -584,10 +584,20 @@ def _run_oaics_custom_method_path(
         client, token, '/backend-api/payments/checkout/confirm', referer,
         attestation=attestation, account_id=account_id, sessionshift_bridge=eff_bridge,
     )
-    confirm_body = {
+    confirm_body: dict[str, Any] = {
         'checkout_session_id': cs_id,
         'selected_payment_method_type': custom_method_id,
     }
+    # checkout amount == 0 (fully discounted promo) has no Stripe setup/payment
+    # intents, so the processor rejects confirmations that lack a confirmation
+    # token. Mint one when possible; otherwise confirm without it.
+    if (authoritative_minor or 0) <= 0:
+        zero_due_ctoken = _oaics_zero_due_confirmation_token(
+            eff_stripe_client, token, state, cs_id, processor_entity, referer,
+            proxy=eff_stripe_proxy, spec=spec, opts=opts,
+        )
+        if zero_due_ctoken:
+            confirm_body['confirm_token'] = zero_due_ctoken
     cst, ctext, _ = client.request(
         'POST',
         'https://chatgpt.com/backend-api/payments/checkout/confirm',
@@ -642,6 +652,71 @@ def _run_oaics_custom_method_path(
         'steps': steps,
     }
     return apply_extract_aliases(result, spec.rail_id, spec=spec)
+
+
+def _oaics_zero_due_confirmation_token(
+    stripe_client: http_client.UpiHttpClient,
+    token: str,
+    state: dict[str, Any] | None,
+    cs_id: str,
+    processor_entity: str,
+    referer: str,
+    *,
+    proxy: str,
+    spec: Any,
+    opts: dict[str, Any],
+) -> str:
+    """Mint a Stripe confirmation token for zero-amount (promo) checkouts.
+
+    Returns '' when the customer session or publishable key is unavailable,
+    in which case the caller proceeds without a token.
+    """
+    svc = _svc()
+    if not isinstance(state, dict):
+        return ''
+    pk = str(
+        state.get('publishable_key')
+        or state.get('stripe_publishable_key')
+        or ''
+    ).strip()
+    customer_secret = svc._first_string(state, ['customer_session_client_secret'])
+    if not pk or not customer_secret:
+        return ''
+    stripe_js_id = str(uuid.uuid4())
+    try:
+        billing = env_billing_identity(spec.country, env_prefix=spec.billing_env_prefix)
+        email = _jwt_email(token)
+    except Exception:
+        billing, email = {}, ''
+    base_return_url = (
+        svc._first_string(state, ['return_url', 'success_url'])
+        or stripe_pages_flow._chatgpt_success_return_url(cs_id, processor_entity)
+    )
+    return_url_host = svc._resolve_return_url_host(spec, opts)
+    return_url = (
+        stripe_pages_flow._stripe_confirm_return_url(
+            cs_id, processor_entity, base_return_url,
+            rail_id=spec.rail_id, return_url_host=return_url_host,
+        )
+        if base_return_url.startswith('https://checkout.stripe.com')
+        else base_return_url
+    )
+    try:
+        elements_session_id, elements_config_id = _oaics_elements_session(
+            stripe_client, pk, customer_secret, 0, stripe_js_id, proxy,
+            spec=spec,
+            stripe_version=str(opts.get('stripe_version') or ''),
+            options=opts,
+        )
+        return _oaics_confirmation_token(
+            stripe_client, pk, billing, email, return_url, stripe_js_id,
+            elements_session_id, elements_config_id, proxy,
+            spec=spec,
+            stripe_version=str(opts.get('stripe_version') or ''),
+            options=opts,
+        )
+    except Exception:
+        return ''
 
 
 def _run_oaics_flow(
