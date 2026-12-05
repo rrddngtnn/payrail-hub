@@ -157,3 +157,6 @@ env_payrail.txt
 !.env.example
 node_modules/
 .venv/
+
+# Local session/token captures (never commit)
+sessions/
